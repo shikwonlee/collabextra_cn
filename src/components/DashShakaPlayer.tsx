@@ -3836,11 +3836,12 @@ export function DashShakaPlayer({
     (e: ChangeEvent<HTMLSelectElement>) => {
       const targetHeight = Number.parseInt(e.target.value, 10);
       if (!Number.isFinite(targetHeight)) return;
+      preferredHeightRef.current = targetHeight;
+      setSelectedQuality(targetHeight);
+
       const hls = hlsRef.current;
       if (hls) {
         if (targetHeight === -1) {
-          preferredHeightRef.current = -1;
-          setSelectedQuality(-1);
           hls.currentLevel = -1;
           revealControls();
           return;
@@ -3848,14 +3849,18 @@ export function DashShakaPlayer({
         let bestIdx = -1;
         let bestBitrate = -1;
         hls.levels.forEach((lvl, idx) => {
-          if (lvl.height === targetHeight && (lvl.bitrate ?? 0) > bestBitrate) {
+          const h =
+            typeof lvl.height === 'number' && lvl.height > 0
+              ? lvl.height
+              : hls.levels.length === 1 && (videoRef.current?.videoHeight ?? 0) > 0
+                ? videoRef.current!.videoHeight
+                : 0;
+          if (h === targetHeight && (lvl.bitrate ?? 0) > bestBitrate) {
             bestBitrate = lvl.bitrate ?? 0;
             bestIdx = idx;
           }
         });
         if (bestIdx >= 0) {
-          preferredHeightRef.current = targetHeight;
-          setSelectedQuality(targetHeight);
           hls.currentLevel = bestIdx;
         }
         revealControls();
@@ -3863,10 +3868,11 @@ export function DashShakaPlayer({
       }
 
       const player = playerRef.current;
-      if (!player) return;
+      if (!player) {
+        revealControls();
+        return;
+      }
       if (targetHeight === -1) {
-        preferredHeightRef.current = -1;
-        setSelectedQuality(-1);
         player.configure({ abr: { enabled: true } });
         revealControls();
         return;
@@ -3877,8 +3883,6 @@ export function DashShakaPlayer({
         .sort((a, b) => (b.bandwidth ?? 0) - (a.bandwidth ?? 0));
       const match = tracks[0];
       if (match) {
-        preferredHeightRef.current = targetHeight;
-        setSelectedQuality(targetHeight);
         player.configure({ abr: { enabled: false } });
         player.selectVariantTrack(match, true);
       }
@@ -4332,24 +4336,41 @@ export function DashShakaPlayer({
 
             <select
               value={
-                selectedQuality === -1 || qualities.some((q) => q.height === selectedQuality)
-                  ? String(selectedQuality)
-                  : qualities.length > 0
-                    ? String(qualities[0].height)
-                    : '-1'
+                qualities.length === 0
+                  ? selectedQuality === -1
+                    ? '-1'
+                    : '1080'
+                  : selectedQuality === -1 || qualities.some((q) => q.height === selectedQuality)
+                    ? String(selectedQuality)
+                    : String(qualities[0].height)
               }
               onChange={handleQualityChange}
               aria-label="Video quality"
               className="h-7 @md:h-7.5 @lg:h-8 px-1.5 @lg:px-2 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-white text-[10px] @lg:text-xs font-semibold outline-none cursor-pointer"
             >
-              <option value="-1" className="bg-[#161614] text-white">
-                Auto
-              </option>
-              {qualities.map((q) => (
-                <option key={q.height} value={String(q.height)} className="bg-[#161614] text-white">
-                  {q.label}
-                </option>
-              ))}
+              {qualities.length === 0 ? (
+                <>
+                  <option value="1080" className="bg-[#161614] text-white">
+                    1080p
+                  </option>
+                  <option value="-1" className="bg-[#161614] text-white">
+                    Auto
+                  </option>
+                </>
+              ) : (
+                <>
+                  {qualities.map((q) => (
+                    <option key={q.height} value={String(q.height)} className="bg-[#161614] text-white">
+                      {q.label}
+                    </option>
+                  ))}
+                  {qualities.length > 1 && (
+                    <option value="-1" className="bg-[#161614] text-white">
+                      Auto
+                    </option>
+                  )}
+                </>
+              )}
             </select>
 
             {isPiPSupported && (

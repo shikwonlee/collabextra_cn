@@ -289,6 +289,11 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
     };
   }, [isVodWithStoryline, vodPlaybackId]);
 
+  const pipTransitionGraceUntilRef = useRef(0);
+  const markPiPTransition = useCallback(() => {
+    pipTransitionGraceUntilRef.current = Date.now() + 3500;
+  }, []);
+
   useEffect(() => {
     hlsDvrAnchorRef.current = null;
     hlsDvrDisplayPctRef.current = null;
@@ -426,12 +431,14 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
           ) => void;
           webkitEnterFullscreen?: () => void;
           webkitPresentationMode?: 'inline' | 'fullscreen' | 'picture-in-picture';
+          autoPictureInPicture?: boolean;
         })
       | null;
     if (!videoEl) return;
 
     playerJsVideoRef.current = videoEl;
     videoEl.disablePictureInPicture = false;
+    videoEl.autoPictureInPicture = true;
 
     if (document.pictureInPictureElement === videoEl) {
       void document
@@ -449,6 +456,16 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       }
       setIsPlayerJsPiP(false);
       return;
+    }
+
+    markPiPTransition();
+
+    if (videoEl.muted) {
+      videoEl.muted = false;
+      if (videoEl.volume === 0) videoEl.volume = 1;
+    }
+    if (videoEl.paused) {
+      void videoEl.play().catch(() => {});
     }
 
     if (
@@ -474,19 +491,8 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
         .then(() => setIsPlayerJsPiP(true))
         .catch(() => {
           setIsPlayerJsPiP(false);
-          if (isMobileDevice()) {
-            void requestElementFullscreen(videoEl as unknown as HTMLElement);
-          }
         });
       return;
-    }
-
-    if (videoEl.muted) {
-      videoEl.muted = false;
-      if (videoEl.volume === 0) videoEl.volume = 1;
-    }
-    if (videoEl.paused) {
-      void videoEl.play().catch(() => {});
     }
 
     if (isIosDevice() && typeof videoEl.webkitEnterFullscreen === 'function') {
@@ -498,8 +504,17 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       return;
     }
 
-    void requestElementFullscreen(videoEl as unknown as HTMLElement);
-  }, []);
+    const stageEl = stageRef.current;
+    if (!getFullscreenElement() && stageEl) {
+      void requestElementFullscreen(stageEl).then((entered) => {
+        if (entered) {
+          void lockLandscapeOrientation();
+        }
+      });
+    } else {
+      void lockLandscapeOrientation();
+    }
+  }, [markPiPTransition]);
 
   const handleSkipAdClick = useCallback(() => {
     if (!skipSegment) return;
@@ -694,8 +709,10 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
 
     const isPiPOrBackgroundTransition = (): boolean => {
       if (typeof document === 'undefined') return false;
+      if (Date.now() < pipTransitionGraceUntilRef.current) return true;
       if (document.pictureInPictureElement) return true;
       if (document.visibilityState === 'hidden') return true;
+      if (typeof document.hasFocus === 'function' && !document.hasFocus()) return true;
       const activeVideo = stageRef.current?.querySelector('video') as
         | (HTMLVideoElement & { webkitPresentationMode?: string })
         | null;
@@ -709,39 +726,17 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       let dashSettleTimer: number | undefined;
       let dashExitConfirmTimer: number | undefined;
 
-      const handleDashFullscreenChange = () => {
-        if (isCancelled) return;
-        const currentFs = getFullscreenElement();
-        if (currentFs) {
-          if (dashExitConfirmTimer !== undefined) {
-            window.clearTimeout(dashExitConfirmTimer);
-            dashExitConfirmTimer = undefined;
-          }
-          hadNativeFullscreen = true;
-        } else if (isMobile && mobileSettled && hadNativeFullscreen) {
-          if (isPiPOrBackgroundTransition()) {
-            hadNativeFullscreen = false;
-            return;
-          }
-          if (dashExitConfirmTimer !== undefined) {
-            window.clearTimeout(dashExitConfirmTimer);
-          }
-          dashExitConfirmTimer = window.setTimeout(() => {
-            dashExitConfirmTimer = undefined;
-            if (isCancelled || getFullscreenElement()) return;
-            if (isPiPOrBackgroundTransition()) {
-              hadNativeFullscreen = false;
-              return;
-            }
-            leaveWatchPage();
-          }, 150);
+      const cancelPendingDashExit = () => {
+        if (dashExitConfirmTimer !== undefined) {
+          window.clearTimeout(dashExitConfirmTimer);
+          dashExitConfirmTimer = undefined;
         }
+        hadNativeFullscreen = false;
       };
 
-      const handleDashIosExitFullscreen = () => {
-        if (!isMobile || isCancelled) return;
+      const scheduleDashExitIfGenuine = () => {
         if (isPiPOrBackgroundTransition()) {
-          hadNativeFullscreen = false;
+          cancelPendingDashExit();
           return;
         }
         if (dashExitConfirmTimer !== undefined) {
@@ -755,7 +750,37 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
             return;
           }
           leaveWatchPage();
-        }, 150);
+        }, 450);
+      };
+
+      const handleDashFullscreenChange = () => {
+        if (isCancelled) return;
+        const currentFs = getFullscreenElement();
+        if (currentFs) {
+          if (dashExitConfirmTimer !== undefined) {
+            window.clearTimeout(dashExitConfirmTimer);
+            dashExitConfirmTimer = undefined;
+          }
+          hadNativeFullscreen = true;
+        } else if (isMobile && mobileSettled && hadNativeFullscreen) {
+          scheduleDashExitIfGenuine();
+        }
+      };
+
+      const handleDashIosExitFullscreen = () => {
+        if (!isMobile || isCancelled) return;
+        scheduleDashExitIfGenuine();
+      };
+
+      const handleDashWindowBlurOrHidden = () => {
+        if (document.visibilityState === 'hidden' || (typeof document.hasFocus === 'function' && !document.hasFocus())) {
+          cancelPendingDashExit();
+        }
+      };
+
+      const handleDashEnterPiP = () => {
+        markPiPTransition();
+        cancelPendingDashExit();
       };
 
       document.addEventListener('fullscreenchange', handleDashFullscreenChange);
@@ -763,6 +788,9 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       document.addEventListener('mozfullscreenchange', handleDashFullscreenChange);
       document.addEventListener('MSFullscreenChange', handleDashFullscreenChange);
       document.addEventListener('webkitendfullscreen', handleDashIosExitFullscreen, true);
+      document.addEventListener('enterpictureinpicture', handleDashEnterPiP, true);
+      document.addEventListener('visibilitychange', handleDashWindowBlurOrHidden);
+      window.addEventListener('blur', handleDashWindowBlurOrHidden);
 
       if (isMobile) {
         void lockLandscapeOrientation();
@@ -785,6 +813,9 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
         document.removeEventListener('mozfullscreenchange', handleDashFullscreenChange);
         document.removeEventListener('MSFullscreenChange', handleDashFullscreenChange);
         document.removeEventListener('webkitendfullscreen', handleDashIosExitFullscreen, true);
+        document.removeEventListener('enterpictureinpicture', handleDashEnterPiP, true);
+        document.removeEventListener('visibilitychange', handleDashWindowBlurOrHidden);
+        window.removeEventListener('blur', handleDashWindowBlurOrHidden);
         unlockOrientation();
         void exitDocumentFullscreen();
       };
@@ -1034,41 +1065,66 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       }
     };
 
-    const handleNativeFullscreenChange = () => {
-      if (isCancelled) return;
-      const currentFs = getFullscreenElement();
-      if (currentFs) {
-        hadNativeFullscreen = true;
-      } else if (isMobile && mobileSettled && hadNativeFullscreen) {
-        if (isPiPOrBackgroundTransition()) {
-          hadNativeFullscreen = false;
-          return;
-        }
-        window.setTimeout(() => {
-          if (isCancelled || getFullscreenElement()) return;
-          if (isPiPOrBackgroundTransition()) {
-            hadNativeFullscreen = false;
-            return;
-          }
-          leaveWatchPage();
-        }, 150);
+    let nativeExitConfirmTimer: number | undefined;
+
+    const cancelPendingNativeExit = () => {
+      if (nativeExitConfirmTimer !== undefined) {
+        window.clearTimeout(nativeExitConfirmTimer);
+        nativeExitConfirmTimer = undefined;
       }
+      hadNativeFullscreen = false;
     };
 
-    const handleIosNativeExitFullscreen = () => {
-      if (!isMobile || isCancelled) return;
+    const scheduleNativeExitIfGenuine = () => {
       if (isPiPOrBackgroundTransition()) {
-        hadNativeFullscreen = false;
+        cancelPendingNativeExit();
         return;
       }
-      window.setTimeout(() => {
+      if (nativeExitConfirmTimer !== undefined) {
+        window.clearTimeout(nativeExitConfirmTimer);
+      }
+      nativeExitConfirmTimer = window.setTimeout(() => {
+        nativeExitConfirmTimer = undefined;
         if (isCancelled || getFullscreenElement()) return;
         if (isPiPOrBackgroundTransition()) {
           hadNativeFullscreen = false;
           return;
         }
         leaveWatchPage();
-      }, 150);
+      }, 450);
+    };
+
+    const handleNativeFullscreenChange = () => {
+      if (isCancelled) return;
+      const currentFs = getFullscreenElement();
+      if (currentFs) {
+        if (nativeExitConfirmTimer !== undefined) {
+          window.clearTimeout(nativeExitConfirmTimer);
+          nativeExitConfirmTimer = undefined;
+        }
+        hadNativeFullscreen = true;
+      } else if (isMobile && mobileSettled && hadNativeFullscreen) {
+        scheduleNativeExitIfGenuine();
+      }
+    };
+
+    const handleIosNativeExitFullscreen = () => {
+      if (!isMobile || isCancelled) return;
+      scheduleNativeExitIfGenuine();
+    };
+
+    const handleNativeWindowBlurOrHidden = () => {
+      if (
+        document.visibilityState === 'hidden' ||
+        (typeof document.hasFocus === 'function' && !document.hasFocus())
+      ) {
+        cancelPendingNativeExit();
+      }
+    };
+
+    const handleNativeEnterPiP = () => {
+      markPiPTransition();
+      cancelPendingNativeExit();
     };
 
     const handlePlayerInit = () => {
@@ -1094,18 +1150,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
 
     const handlePlayerExitFullscreen = () => {
       if (isMobile && mobileSettled && hadNativeFullscreen && !isCancelled) {
-        if (isPiPOrBackgroundTransition()) {
-          hadNativeFullscreen = false;
-          return;
-        }
-        window.setTimeout(() => {
-          if (isCancelled || getFullscreenElement()) return;
-          if (isPiPOrBackgroundTransition()) {
-            hadNativeFullscreen = false;
-            return;
-          }
-          leaveWatchPage();
-        }, 150);
+        scheduleNativeExitIfGenuine();
       }
     };
 
@@ -1275,7 +1320,10 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
     document.addEventListener('mozfullscreenchange', handleNativeFullscreenChange);
     document.addEventListener('MSFullscreenChange', handleNativeFullscreenChange);
     document.addEventListener('webkitendfullscreen', handleIosNativeExitFullscreen, true);
+    document.addEventListener('enterpictureinpicture', handleNativeEnterPiP, true);
+    document.addEventListener('visibilitychange', handleNativeWindowBlurOrHidden);
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('blur', handleNativeWindowBlurOrHidden);
     window.addEventListener('pagehide', handlePageUnload);
     window.addEventListener('beforeunload', handlePageUnload);
 
@@ -1566,7 +1614,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
         activeHlsDvrController = hlsDvrController;
 
         const hlsConfig: Record<string, unknown> = {
-          enableWorker: true,
+          enableWorker: !isIosDevice(),
           progressive: !isNativeDeltaHls,
           lowLatencyMode: isNativeDeltaHls,
           preferManagedMediaSource: true,
@@ -1749,6 +1797,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       protectedHlsSession?.revoke();
       protectedHlsSession = null;
       if (settleTimer !== undefined) window.clearTimeout(settleTimer);
+      if (nativeExitConfirmTimer !== undefined) window.clearTimeout(nativeExitConfirmTimer);
       if (initFallbackTimer !== undefined) window.clearTimeout(initFallbackTimer);
       if (autoReauthTimer !== undefined) window.clearTimeout(autoReauthTimer);
 
@@ -1759,7 +1808,10 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       document.removeEventListener('mozfullscreenchange', handleNativeFullscreenChange);
       document.removeEventListener('MSFullscreenChange', handleNativeFullscreenChange);
       document.removeEventListener('webkitendfullscreen', handleIosNativeExitFullscreen, true);
+      document.removeEventListener('enterpictureinpicture', handleNativeEnterPiP, true);
+      document.removeEventListener('visibilitychange', handleNativeWindowBlurOrHidden);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('blur', handleNativeWindowBlurOrHidden);
       window.removeEventListener('pagehide', handlePageUnload);
       window.removeEventListener('beforeunload', handlePageUnload);
 
@@ -1830,12 +1882,19 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
             mode: 'inline' | 'fullscreen' | 'picture-in-picture'
           ) => void;
           webkitPresentationMode?: 'inline' | 'fullscreen' | 'picture-in-picture';
+          autoPictureInPicture?: boolean;
+          disableRemotePlayback?: boolean;
         })
       | null = null;
+    let userPausedPlayerJs = false;
 
     const refreshBoundPiPSupport = () => {
       if (!boundVideo) return;
       boundVideo.disablePictureInPicture = false;
+      boundVideo.autoPictureInPicture = true;
+      if (isIosDevice()) {
+        boundVideo.disableRemotePlayback = true;
+      }
       const standardSupported =
         typeof document !== 'undefined' &&
         Boolean(document.pictureInPictureEnabled) &&
@@ -1847,6 +1906,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
     };
 
     const handleEnterPiP = () => {
+      markPiPTransition();
       setIsPlayerJsPiP(true);
     };
 
@@ -1857,14 +1917,110 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
     const handleWebkitPresentationChange = () => {
       if (!boundVideo) return;
       const active = boundVideo.webkitPresentationMode === 'picture-in-picture';
+      if (active) {
+        markPiPTransition();
+      }
       setIsPlayerJsPiP(active);
     };
+
+    const handleVideoPlay = () => {
+      userPausedPlayerJs = false;
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.playbackState = 'playing';
+        } catch {
+          // Ignore MediaSession errors
+        }
+      }
+    };
+
+    const handleVideoPause = () => {
+      if (document.visibilityState === 'visible') {
+        userPausedPlayerJs = true;
+      }
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.playbackState = 'paused';
+        } catch {
+          // Ignore MediaSession errors
+        }
+      }
+    };
+
+    const handlePiPVisibilityRecovery = () => {
+      if (!boundVideo) return;
+      const inPiP =
+        document.pictureInPictureElement === boundVideo ||
+        boundVideo.webkitPresentationMode === 'picture-in-picture';
+      if (document.visibilityState === 'hidden' && inPiP && !userPausedPlayerJs && boundVideo.paused) {
+        void boundVideo.play().catch(() => {});
+      }
+    };
+
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      const ms = navigator.mediaSession;
+      try {
+        if (typeof MediaMetadata !== 'undefined') {
+          ms.metadata = new MediaMetadata({
+            title: video.title || 'Live Stream',
+            artist: 'CollabEXTRA',
+            ...(video.thumbnailSrc
+              ? { artwork: [{ src: video.thumbnailSrc, sizes: '512x512', type: 'image/jpeg' }] }
+              : {}),
+          });
+        }
+      } catch {
+        // Ignore MediaMetadata errors
+      }
+      const safeSetHandler = (action: string, handler: (() => void) | null) => {
+        try {
+          ms.setActionHandler(action as MediaSessionAction, handler);
+        } catch {
+          // Unsupported action
+        }
+      };
+      safeSetHandler('play', () => {
+        if (!boundVideo) return;
+        userPausedPlayerJs = false;
+        void boundVideo.play().catch(() => {});
+      });
+      safeSetHandler('pause', () => {
+        if (!boundVideo) return;
+        userPausedPlayerJs = true;
+        boundVideo.pause();
+      });
+      safeSetHandler('enterpictureinpicture', () => {
+        if (!boundVideo) return;
+        markPiPTransition();
+        boundVideo.disablePictureInPicture = false;
+        boundVideo.autoPictureInPicture = true;
+        if (
+          typeof boundVideo.requestPictureInPicture === 'function' &&
+          document.pictureInPictureEnabled
+        ) {
+          void boundVideo.requestPictureInPicture().catch(() => {});
+        } else if (
+          typeof boundVideo.webkitSetPresentationMode === 'function' &&
+          boundVideo.webkitSupportsPresentationMode?.('picture-in-picture')
+        ) {
+          try {
+            boundVideo.webkitSetPresentationMode('picture-in-picture');
+          } catch {
+            // Ignore
+          }
+        }
+      });
+    }
 
     const bindVideoElement = () => {
       const videoEl = containerEl.querySelector('video') as typeof boundVideo;
       if (!videoEl) return;
 
       videoEl.disablePictureInPicture = false;
+      videoEl.autoPictureInPicture = true;
+      if (isIosDevice()) {
+        videoEl.disableRemotePlayback = true;
+      }
 
       if (boundVideo === videoEl) return;
 
@@ -1877,6 +2033,8 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
           'webkitpresentationmodechanged',
           handleWebkitPresentationChange
         );
+        boundVideo.removeEventListener('play', handleVideoPlay);
+        boundVideo.removeEventListener('pause', handleVideoPause);
       }
 
       boundVideo = videoEl;
@@ -1889,14 +2047,28 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       videoEl.addEventListener('enterpictureinpicture', handleEnterPiP);
       videoEl.addEventListener('leavepictureinpicture', handleLeavePiP);
       videoEl.addEventListener('webkitpresentationmodechanged', handleWebkitPresentationChange);
+      videoEl.addEventListener('play', handleVideoPlay);
+      videoEl.addEventListener('pause', handleVideoPause);
     };
 
     bindVideoElement();
+    document.addEventListener('visibilitychange', handlePiPVisibilityRecovery);
     const observer = new MutationObserver(bindVideoElement);
     observer.observe(containerEl, { childList: true, subtree: true });
 
     return () => {
       observer.disconnect();
+      document.removeEventListener('visibilitychange', handlePiPVisibilityRecovery);
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        const ms = navigator.mediaSession;
+        (['play', 'pause', 'enterpictureinpicture'] as MediaSessionAction[]).forEach((action) => {
+          try {
+            ms.setActionHandler(action, null);
+          } catch {
+            // Ignore cleanup error
+          }
+        });
+      }
       if (boundVideo) {
         boundVideo.removeEventListener('loadedmetadata', refreshBoundPiPSupport);
         boundVideo.removeEventListener('canplay', refreshBoundPiPSupport);
@@ -1906,13 +2078,15 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
           'webkitpresentationmodechanged',
           handleWebkitPresentationChange
         );
+        boundVideo.removeEventListener('play', handleVideoPlay);
+        boundVideo.removeEventListener('pause', handleVideoPause);
         if (document.pictureInPictureElement === boundVideo) {
           void document.exitPictureInPicture().catch(() => {});
         }
       }
       playerJsVideoRef.current = null;
     };
-  }, [isDashShaka, retrySeed, video.id]);
+  }, [isDashShaka, markPiPTransition, retrySeed, video.id, video.thumbnailSrc, video.title]);
 
   const getHlsDvrBounds = useCallback(() => {
     const videoEl = playerJsVideoRef.current;
@@ -2846,6 +3020,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
               onControlsVisibilityChange={setIsControlsVisible}
               onPlayingChange={handlePlayingChange}
               onMobileExitFullscreen={leaveWatchPage}
+              onPiPTransitionStart={markPiPTransition}
             />
           ) : (
             <>

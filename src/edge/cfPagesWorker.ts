@@ -102,7 +102,20 @@ async function hmacSha256(keyBytes: Uint8Array, dataBytes: Uint8Array): Promise<
   return new Uint8Array(sig);
 }
 
-async function fetchWithCfTimeout(
+interface CfExecutionContext {
+  waitUntil?: (promise: Promise<unknown>) => void;
+}
+
+function getCfDefaultEdgeCache(): Cache | null {
+  try {
+    const maybeCaches = (globalThis as unknown as { caches?: { default?: Cache } }).caches;
+    return maybeCaches && maybeCaches.default ? maybeCaches.default : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchCfWithTimeout(
   input: RequestInfo | URL,
   init: RequestInit = {},
   timeoutMs = 7000
@@ -114,6 +127,43 @@ async function fetchWithCfTimeout(
   } finally {
     globalThis.clearTimeout(timer);
   }
+}
+
+async function fetchWithCfTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = 7000
+): Promise<Response> {
+  return fetchCfWithTimeout(input, init, timeoutMs);
+}
+
+async function fetchCfWithRetry(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = 7000,
+  retries = 1
+): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      const res = await fetchCfWithTimeout(input, init, timeoutMs);
+      if (res.ok || res.status < 500 || attempt >= retries) {
+        return res;
+      }
+      try {
+        await res.body?.cancel();
+      } catch {
+        // Ignore body cancel errors
+      }
+    } catch (err) {
+      lastError = err;
+      if (attempt >= retries) {
+        throw err;
+      }
+    }
+    await new Promise((resolve) => globalThis.setTimeout(resolve, 180));
+  }
+  throw lastError instanceof Error ? lastError : new Error('Upstream fetch failed');
 }
 
 async function resolveFallbackC1Token(
@@ -1092,14 +1142,6 @@ interface CfDynamicHlsCacheEntry {
   livestreamId: number | null;
   isStillLive: boolean;
   liveCheckAtMs: number;
-  liveCheckPromise: Promise<boolean> | null;
-  refreshPromise: Promise<{
-    ok: boolean;
-    offline: boolean;
-    status: number;
-    masterText: string;
-    isEventPlayback: boolean;
-  }> | null;
 }
 
 const cfDynamicHlsCache = new Map<string, CfDynamicHlsCacheEntry>();
@@ -1336,7 +1378,7 @@ function unsealCfUrlTokenSync(token: string, sid: string, env: WorkerEnv): strin
   return SYNC_UTF8_DECODER.decode(plain);
 }
 
-const CF_MAX_LIVE_MEDIA_SEGMENTS = 450;
+const CF_MAX_LIVE_MEDIA_SEGMENTS = 75;
 
 function isCfSegmentScopedTag(trimmedTag: string): boolean {
   return (
@@ -1354,13 +1396,15 @@ function isCfSegmentScopedTag(trimmedTag: string): boolean {
 
 function trimCfLiveMediaPlaylist(
   playlistText: string,
-  maxSegments = CF_MAX_LIVE_MEDIA_SEGMENTS
+  maxSegments = CF_MAX_LIVE_MEDIA_SEGMENTS,
+  forceLiveTrim = false
 ): string {
   if (/#EXT-X-STREAM-INF/i.test(playlistText) || !/#EXTINF:/i.test(playlistText)) {
     return playlistText;
   }
   const isCompletedOrVod =
-    /#EXT-X-ENDLIST/i.test(playlistText) || /#EXT-X-PLAYLIST-TYPE\s*:\s*VOD/i.test(playlistText);
+    !forceLiveTrim &&
+    (/#EXT-X-ENDLIST/i.test(playlistText) || /#EXT-X-PLAYLIST-TYPE\s*:\s*VOD/i.test(playlistText));
 
   const lines = playlistText.split(/\r?\n/);
   let firstSegIdx = -1;
@@ -2043,31 +2087,20 @@ async function isCfKickChannelStillLive(sourceKey: string, env: WorkerEnv): Prom
   if (now - entry.liveCheckAtMs < 30_000) {
     return entry.isStillLive;
   }
-  if (entry.liveCheckPromise) {
-    return entry.liveCheckPromise;
+
+  const chRes = await fetchCfKickChannelLiveState(slug);
+  const tNow = Date.now();
+  entry.liveCheckAtMs = tNow;
+  if (chRes.ok) {
+    entry.isStillLive = true;
+    entry.isOffline = false;
+  } else if (chRes.offline) {
+    entry.isStillLive = false;
+    entry.isOffline = true;
+    entry.masterText = '';
+    entry.refreshAtMs = tNow + 10_000;
   }
-
-  entry.liveCheckPromise = (async () => {
-    try {
-      const chRes = await fetchCfKickChannelLiveState(slug);
-      const tNow = Date.now();
-      entry.liveCheckAtMs = tNow;
-      if (chRes.ok) {
-        entry.isStillLive = true;
-        entry.isOffline = false;
-      } else if (chRes.offline) {
-        entry.isStillLive = false;
-        entry.isOffline = true;
-        entry.masterText = '';
-        entry.refreshAtMs = tNow + 10_000;
-      }
-      return entry.isStillLive;
-    } finally {
-      entry.liveCheckPromise = null;
-    }
-  })();
-
-  return entry.liveCheckPromise;
+  return entry.isStillLive;
 }
 
 async function resolveCfDynamicHls(
@@ -2101,8 +2134,6 @@ async function resolveCfDynamicHls(
       livestreamId: null,
       isStillLive: false,
       liveCheckAtMs: 0,
-      liveCheckPromise: null,
-      refreshPromise: null,
     };
     cfDynamicHlsCache.set(cacheKey, entry);
   }
@@ -2120,139 +2151,130 @@ async function resolveCfDynamicHls(
   if (!forceRefresh && entry.isOffline && now - entry.fetchedAtMs < 10_000) {
     return { ok: false, offline: true, status: 404, masterText: '', isEventPlayback: false };
   }
-  if (entry.refreshPromise) {
-    return entry.refreshPromise;
-  }
 
-  entry.refreshPromise = (async () => {
+  try {
+    const chRes = await fetchCfKickChannelLiveState(slug);
+    const tNow = Date.now();
+    if (chRes.offline) {
+      entry.masterText = '';
+      entry.fetchedAtMs = tNow;
+      entry.refreshAtMs = tNow + 10_000;
+      entry.isOffline = true;
+      entry.isStillLive = false;
+      entry.isEventPlayback = false;
+      entry.livestreamId = null;
+      return { ok: false, offline: true, status: 404, masterText: '', isEventPlayback: false };
+    }
+
+    if (!chRes.ok || !chRes.playbackUrl) {
+      entry.fetchedAtMs = tNow;
+      entry.isOffline = false;
+      return {
+        ok: false,
+        offline: false,
+        status: chRes.status || 502,
+        masterText: '',
+        isEventPlayback: false,
+      };
+    }
+
+    if (
+      !forceRefresh &&
+      entry.isEventPlayback &&
+      entry.masterText &&
+      entry.livestreamId !== null &&
+      entry.livestreamId === chRes.livestreamId
+    ) {
+      entry.fetchedAtMs = tNow;
+      entry.liveCheckAtMs = tNow;
+      entry.isOffline = false;
+      entry.isStillLive = true;
+      entry.refreshAtMs = tNow + 60_000;
+      return {
+        ok: true,
+        offline: false,
+        status: 200,
+        masterText: entry.masterText,
+        isEventPlayback: true,
+      };
+    }
+
+    const eventMaster = await resolveCfKickEventMaster(slug, chRes.livestreamId, chRes.channelId);
+    if (eventMaster) {
+      const completedAt = Date.now();
+      entry.masterText = eventMaster;
+      entry.fetchedAtMs = completedAt;
+      entry.liveCheckAtMs = completedAt;
+      entry.isOffline = false;
+      entry.isStillLive = true;
+      entry.isEventPlayback = true;
+      entry.livestreamId = chRes.livestreamId;
+      entry.refreshAtMs = completedAt + 60_000;
+      return {
+        ok: true,
+        offline: false,
+        status: 200,
+        masterText: eventMaster,
+        isEventPlayback: true,
+      };
+    }
+
     try {
-      const chRes = await fetchCfKickChannelLiveState(slug);
-      const tNow = Date.now();
-      if (chRes.offline) {
-        entry!.masterText = '';
-        entry!.fetchedAtMs = tNow;
-        entry!.refreshAtMs = tNow + 10_000;
-        entry!.isOffline = true;
-        entry!.isStillLive = false;
-        entry!.isEventPlayback = false;
-        entry!.livestreamId = null;
-        return { ok: false, offline: true, status: 404, masterText: '', isEventPlayback: false };
-      }
-
-      if (!chRes.ok || !chRes.playbackUrl) {
-        entry!.fetchedAtMs = tNow;
-        entry!.isOffline = false;
+      const mRes = await fetchWithCfTimeout(
+        chRes.playbackUrl,
+        {
+          method: 'GET',
+          headers: {
+            Origin: 'https://player.kick.com',
+            Referer: 'https://player.kick.com/',
+            'User-Agent': 'Mozilla/5.0',
+          },
+        },
+        7500
+      );
+      if (!mRes.ok) {
         return {
           ok: false,
           offline: false,
-          status: chRes.status || 502,
+          status: mRes.status || 502,
           masterText: '',
           isEventPlayback: false,
         };
       }
-
-      if (
-        !forceRefresh &&
-        entry!.isEventPlayback &&
-        entry!.masterText &&
-        entry!.livestreamId !== null &&
-        entry!.livestreamId === chRes.livestreamId
-      ) {
-        entry!.fetchedAtMs = tNow;
-        entry!.liveCheckAtMs = tNow;
-        entry!.isOffline = false;
-        entry!.isStillLive = true;
-        entry!.refreshAtMs = tNow + 60_000;
-        return {
-          ok: true,
-          offline: false,
-          status: 200,
-          masterText: entry!.masterText,
-          isEventPlayback: true,
-        };
-      }
-
-      const eventMaster = await resolveCfKickEventMaster(slug, chRes.livestreamId, chRes.channelId);
-      if (eventMaster) {
-        const completedAt = Date.now();
-        entry!.masterText = eventMaster;
-        entry!.fetchedAtMs = completedAt;
-        entry!.liveCheckAtMs = completedAt;
-        entry!.isOffline = false;
-        entry!.isStillLive = true;
-        entry!.isEventPlayback = true;
-        entry!.livestreamId = chRes.livestreamId;
-        entry!.refreshAtMs = completedAt + 60_000;
-        return {
-          ok: true,
-          offline: false,
-          status: 200,
-          masterText: eventMaster,
-          isEventPlayback: true,
-        };
-      }
-
-      try {
-        const mRes = await fetchWithCfTimeout(
-          chRes.playbackUrl,
-          {
-            method: 'GET',
-            headers: {
-              Origin: 'https://player.kick.com',
-              Referer: 'https://player.kick.com/',
-              'User-Agent': 'Mozilla/5.0',
-            },
-          },
-          7500
-        );
-        if (!mRes.ok) {
-          return {
-            ok: false,
-            offline: false,
-            status: mRes.status || 502,
-            masterText: '',
-            isEventPlayback: false,
-          };
-        }
-        const rawMaster = await mRes.text();
-        if (!rawMaster.includes('#EXTM3U')) {
-          return { ok: false, offline: false, status: 502, masterText: '', isEventPlayback: false };
-        }
-
-        const normalizedMaster = absolutizeCfMasterPlaylist(rawMaster, mRes.url || chRes.playbackUrl);
-        const tokenExpMs = parseCfJwtTokenExpMs(chRes.playbackUrl);
-        const completedAt = Date.now();
-
-        entry!.masterText = normalizedMaster;
-        entry!.fetchedAtMs = completedAt;
-        entry!.liveCheckAtMs = completedAt;
-        entry!.isOffline = false;
-        entry!.isStillLive = true;
-        entry!.isEventPlayback = false;
-        entry!.livestreamId = chRes.livestreamId;
-        entry!.refreshAtMs = Math.min(
-          completedAt + 25_000,
-          Math.max(completedAt + 15_000, tokenExpMs - 90_000)
-        );
-
-        return {
-          ok: true,
-          offline: false,
-          status: 200,
-          masterText: normalizedMaster,
-          isEventPlayback: false,
-        };
-      } catch {
+      const rawMaster = await mRes.text();
+      if (!rawMaster.includes('#EXTM3U')) {
         return { ok: false, offline: false, status: 502, masterText: '', isEventPlayback: false };
       }
+
+      const normalizedMaster = absolutizeCfMasterPlaylist(rawMaster, mRes.url || chRes.playbackUrl);
+      const tokenExpMs = parseCfJwtTokenExpMs(chRes.playbackUrl);
+      const completedAt = Date.now();
+
+      entry.masterText = normalizedMaster;
+      entry.fetchedAtMs = completedAt;
+      entry.liveCheckAtMs = completedAt;
+      entry.isOffline = false;
+      entry.isStillLive = true;
+      entry.isEventPlayback = false;
+      entry.livestreamId = chRes.livestreamId;
+      entry.refreshAtMs = Math.min(
+        completedAt + 25_000,
+        Math.max(completedAt + 15_000, tokenExpMs - 90_000)
+      );
+
+      return {
+        ok: true,
+        offline: false,
+        status: 200,
+        masterText: normalizedMaster,
+        isEventPlayback: false,
+      };
     } catch {
       return { ok: false, offline: false, status: 502, masterText: '', isEventPlayback: false };
-    } finally {
-      entry!.refreshPromise = null;
     }
-  })();
-
-  return entry.refreshPromise;
+  } catch {
+    return { ok: false, offline: false, status: 502, masterText: '', isEventPlayback: false };
+  }
 }
 
 function isSafeCfPublicHttpsUrl(rawUrl: string): boolean {
@@ -2452,11 +2474,31 @@ function rewriteCfMasterWithStatelessChildProxy(
 
 const CF_SAFE_REL_PATH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,220}$/;
 
+function isSafeCfRelativeSegmentPath(relR: string): boolean {
+  if (!relR || relR.length > 700) return false;
+  if (
+    relR.startsWith('/') ||
+    relR.startsWith('?') ||
+    relR.includes('..') ||
+    relR.includes('\\') ||
+    relR.includes('#') ||
+    /[\s\u0000-\u001F\u007F]/.test(relR) ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(relR)
+  ) {
+    return false;
+  }
+  const qIdx = relR.indexOf('?');
+  const pathOnly = qIdx >= 0 ? relR.slice(0, qIdx) : relR;
+  return CF_SAFE_REL_PATH_RE.test(pathOnly) && !isCfHlsPlaylistUri(pathOnly);
+}
+
 interface CfCompiledChildTemplate {
   templateText: string;
   dirBases: string[];
   fullUrls: string[];
 }
+
+const cfSegTokenCache = new Map<string, string>();
 
 function compileCfChildPlaylistTemplate(
   normalizedChild: string,
@@ -2540,19 +2582,14 @@ function compileCfChildPlaylistTemplate(
       (proxyAllSegments || isOriginRestrictedCfHlsHost(trimmed))
     ) {
       const qIdx = trimmed.indexOf('?');
-      if (qIdx < 0) {
-        const lastSlash = trimmed.lastIndexOf('/');
-        if (lastSlash > 8) {
-          const baseUrl = trimmed.slice(0, lastSlash + 1);
-          const relPath = trimmed.slice(lastSlash + 1);
-          if (
-            CF_SAFE_REL_PATH_RE.test(relPath) &&
-            !relPath.includes('..') &&
-            !relPath.startsWith('/')
-          ) {
-            output[i] = allocDirToken(baseUrl) + encodeURIComponent(relPath);
-            continue;
-          }
+      const pathOnlyEnd = qIdx >= 0 ? qIdx : trimmed.length;
+      const lastSlash = trimmed.lastIndexOf('/', pathOnlyEnd);
+      if (lastSlash > 8) {
+        const baseUrl = trimmed.slice(0, lastSlash + 1);
+        const relPathAndQuery = trimmed.slice(lastSlash + 1);
+        if (isSafeCfRelativeSegmentPath(relPathAndQuery)) {
+          output[i] = allocDirToken(baseUrl) + encodeURIComponent(relPathAndQuery);
+          continue;
         }
       }
       output[i] = allocFullToken(trimmed);
@@ -2577,34 +2614,50 @@ function instantiateCfChildPlaylistTemplate(
   const segExp = Math.ceil((Date.now() + 6 * 60 * 60_000) / 3_600_000) * 3_600_000;
   const sealTokens = sid.startsWith('live1_') || sid.startsWith('ext_');
   const signKey = getCfStreamSignKeySync(env);
-  let text = compiled.templateText;
 
+  const dirPrefixes = new Array<string>(compiled.dirBases.length);
   for (let i = 0; i < compiled.dirBases.length; i += 1) {
     const baseUrl = compiled.dirBases[i];
-    const encodedDir = sealCfUrlTokenSync(baseUrl, sid, env);
-    const sig = signCfStreamTokenSync(
-      sid,
-      'hls',
-      `segdir|${encodedDir}`,
-      segExp,
-      env,
-      signKey
-    );
-    const prefix = `/api/s/hls/${sid}/seg?d=${encodeURIComponent(encodedDir)}&exp=${segExp}&sig=${sig}&r=`;
-    text = text.replaceAll(`\x01D${i}\x01`, prefix);
+    const cacheKey = `d|${sid}|${segExp}|${baseUrl}`;
+    let prefix = cfSegTokenCache.get(cacheKey);
+    if (!prefix) {
+      const encodedDir = sealCfUrlTokenSync(baseUrl, sid, env);
+      const sig = signCfStreamTokenSync(
+        sid,
+        'hls',
+        `segdir|${encodedDir}`,
+        segExp,
+        env,
+        signKey
+      );
+      prefix = `/api/s/hls/${sid}/seg?d=${encodeURIComponent(encodedDir)}&exp=${segExp}&sig=${sig}&r=`;
+      cfSegTokenCache.set(cacheKey, prefix);
+      trimCfSmallCache(cfSegTokenCache, 400);
+    }
+    dirPrefixes[i] = prefix;
   }
 
+  const fullProxies = new Array<string>(compiled.fullUrls.length);
   for (let i = 0; i < compiled.fullUrls.length; i += 1) {
     const absUrl = compiled.fullUrls[i];
-    const encodedU = sealTokens
-      ? sealCfUrlTokenSync(absUrl, sid, env)
-      : toBase64Url(SYNC_UTF8_ENCODER.encode(absUrl));
-    const sig = signCfStreamTokenSync(sid, 'hls', `seg|${encodedU}`, segExp, env, signKey);
-    const fullProxy = `/api/s/hls/${sid}/seg?u=${encodeURIComponent(encodedU)}&exp=${segExp}&sig=${sig}`;
-    text = text.replaceAll(`\x01U${i}\x01`, fullProxy);
+    const cacheKey = `u|${sid}|${segExp}|${absUrl}`;
+    let fullProxy = cfSegTokenCache.get(cacheKey);
+    if (!fullProxy) {
+      const encodedU = sealTokens
+        ? sealCfUrlTokenSync(absUrl, sid, env)
+        : toBase64Url(SYNC_UTF8_ENCODER.encode(absUrl));
+      const sig = signCfStreamTokenSync(sid, 'hls', `seg|${encodedU}`, segExp, env, signKey);
+      fullProxy = `/api/s/hls/${sid}/seg?u=${encodeURIComponent(encodedU)}&exp=${segExp}&sig=${sig}`;
+      cfSegTokenCache.set(cacheKey, fullProxy);
+      trimCfSmallCache(cfSegTokenCache, 400);
+    }
+    fullProxies[i] = fullProxy;
   }
 
-  return text;
+  return compiled.templateText.replace(/\x01([DU])(\d+)\x01/g, (_m, kind: string, idxStr: string) => {
+    const idx = Number(idxStr);
+    return kind === 'D' ? dirPrefixes[idx] || '' : fullProxies[idx] || '';
+  });
 }
 
 function rewriteCfOriginRestrictedChildPlaylist(
@@ -2748,24 +2801,9 @@ const cfXResolveCache = new Map<
     expiresAt: number;
   }
 >();
-const cfXResolveInFlight = new Map<
-  string,
-  Promise<{ ok: boolean; status: number; masterUrl?: string; error?: string }>
->();
 const cfLive1MasterCache = new Map<
   string,
   { masterUrl: string; finalUrl: string; rawMaster: string; fetchedAtMs: number }
->();
-const cfLive1MasterInFlight = new Map<
-  string,
-  Promise<{
-    ok: boolean;
-    status: number;
-    error?: string;
-    masterUrl?: string;
-    finalUrl?: string;
-    rawMaster?: string;
-  }>
 >();
 const CF_LIVE1_MASTER_TTL_MS = 25_000;
 
@@ -2776,14 +2814,12 @@ interface CfChildPlaylistEntry {
   fetchedAtMs: number;
 }
 const cfChildPlaylistCache = new Map<string, CfChildPlaylistEntry>();
-const cfChildPlaylistInFlight = new Map<
+const cfInstantiatedChildCache = new Map<
   string,
-  Promise<
-    | { ok: true; entry: CfChildPlaylistEntry }
-    | { ok: false; status: number; reauth: boolean }
-  >
+  { bodyText: string; fetchedAtMs: number }
 >();
 const CF_CHILD_PLAYLIST_TTL_MS = 1_500;
+const CF_CHILD_STALE_FALLBACK_MS = 15_000;
 
 interface CfKeyCacheEntry {
   bytes: Uint8Array;
@@ -2791,10 +2827,6 @@ interface CfKeyCacheEntry {
   fetchedAtMs: number;
 }
 const cfKeyCache = new Map<string, CfKeyCacheEntry>();
-const cfKeyInFlight = new Map<
-  string,
-  Promise<{ ok: true; entry: CfKeyCacheEntry } | { ok: false; status: number }>
->();
 const CF_KEY_CACHE_TTL_MS = 10 * 60_000;
 
 function trimCfSmallCache<T>(map: Map<string, T>, maxSize = 64): void {
@@ -2836,83 +2868,73 @@ async function fetchCfLive1MasterCoalesced(
         rawMaster: cached.rawMaster,
       };
     }
-    const pending = cfLive1MasterInFlight.get(masterUrl);
-    if (pending) return pending;
   }
 
-  const job = (async () => {
-    try {
-      const probeRes = await fetchWithCfTimeout(
+  try {
+    const probeRes = await fetchCfWithRetry(
+      masterUrl,
+      {
+        method: 'GET',
+        headers: isCfXAuthHost(masterUrl)
+          ? buildCfXLiveKeyHeaders(env)
+          : { 'User-Agent': 'Mozilla/5.0' },
+      },
+      8000,
+      1
+    );
+    if (!probeRes.ok) {
+      if (
+        probeRes.status === 401 ||
+        probeRes.status === 403 ||
+        probeRes.status === 404 ||
+        probeRes.status === 410
+      ) {
+        return {
+          ok: false,
+          status: probeRes.status === 401 || probeRes.status === 403 ? 403 : 404,
+          error:
+            probeRes.status === 401 || probeRes.status === 403
+              ? 'Stream access was denied by upstream host.'
+              : 'Live stream is currently offline or expired.',
+        };
+      }
+      return { ok: false, status: probeRes.status || 502, error: 'Upstream playlist error' };
+    }
+    const rawMaster = await probeRes.text();
+    const finalUrl = probeRes.url || masterUrl;
+    if (rawMaster.includes('#EXTM3U')) {
+      cfLive1MasterCache.set('live1', {
         masterUrl,
-        {
-          method: 'GET',
-          headers: isCfXAuthHost(masterUrl)
-            ? buildCfXLiveKeyHeaders(env)
-            : { 'User-Agent': 'Mozilla/5.0' },
-        },
-        8000
-      );
-      if (!probeRes.ok) {
-        if (
-          probeRes.status === 401 ||
-          probeRes.status === 403 ||
-          probeRes.status === 404 ||
-          probeRes.status === 410
-        ) {
-          return {
-            ok: false,
-            status: probeRes.status === 401 || probeRes.status === 403 ? 403 : 404,
-            error:
-              probeRes.status === 401 || probeRes.status === 403
-                ? 'Stream access was denied by upstream host.'
-                : 'Live stream is currently offline or expired.',
-          };
-        }
-        return { ok: false, status: probeRes.status || 502, error: 'Upstream playlist error' };
-      }
-      const rawMaster = await probeRes.text();
-      const finalUrl = probeRes.url || masterUrl;
-      if (rawMaster.includes('#EXTM3U')) {
-        cfLive1MasterCache.set('live1', {
-          masterUrl,
-          finalUrl,
-          rawMaster,
-          fetchedAtMs: Date.now(),
-        });
-      }
-      if (validateKeyAccess) {
-        const keyMatch = rawMaster.match(/#EXT-X-KEY:[^\n]*URI="([^"]+)"/i);
-        if (keyMatch?.[1]) {
-          const resolvedKeyUrl = new URL(keyMatch[1], finalUrl).toString();
-          if (isXLiveVideoKeyCfUrl(resolvedKeyUrl)) {
-            const keyRes = await fetchWithCfTimeout(
-              resolvedKeyUrl,
-              { method: 'GET', headers: buildCfXLiveKeyHeaders(env) },
-              7000
-            );
-            if (keyRes.status === 401 || keyRes.status === 403) {
-              return {
-                ok: false,
-                status: 403,
-                error:
-                  'This private stream is AES-128 encrypted and X denied key access (403). Configure X_AUTH_TOKEN and X_CT0 from an authorized follower account on the server to decrypt it.',
-              };
-            }
+        finalUrl,
+        rawMaster,
+        fetchedAtMs: Date.now(),
+      });
+    }
+    if (validateKeyAccess) {
+      const keyMatch = rawMaster.match(/#EXT-X-KEY:[^\n]*URI="([^"]+)"/i);
+      if (keyMatch?.[1]) {
+        const resolvedKeyUrl = new URL(keyMatch[1], finalUrl).toString();
+        if (isXLiveVideoKeyCfUrl(resolvedKeyUrl)) {
+          const keyRes = await fetchCfWithTimeout(
+            resolvedKeyUrl,
+            { method: 'GET', headers: buildCfXLiveKeyHeaders(env) },
+            7000
+          );
+          if (keyRes.status === 401 || keyRes.status === 403) {
+            return {
+              ok: false,
+              status: 403,
+              error:
+                'This private stream is AES-128 encrypted and X denied key access (403). Configure X_AUTH_TOKEN and X_CT0 from an authorized follower account on the server to decrypt it.',
+            };
           }
         }
       }
-      return { ok: true, status: 200, masterUrl, finalUrl, rawMaster };
-    } catch {
-      return { ok: false, status: 502, error: 'Upstream playlist error' };
     }
-  })().finally(() => {
-    cfLive1MasterInFlight.delete(masterUrl);
-  });
-
-  if (!forceRefresh) {
-    cfLive1MasterInFlight.set(masterUrl, job);
+    return { ok: true, status: 200, masterUrl, finalUrl, rawMaster };
+  } catch {
+    return { ok: false, status: 502, error: 'Upstream playlist error' };
   }
-  return job;
 }
 
 async function resolveCfXLiveStreamSourceUncached(
@@ -3168,21 +3190,12 @@ async function resolveCfXLiveStreamSource(
     if (cached && now < cached.expiresAt) {
       return cached.result;
     }
-    const pending = cfXResolveInFlight.get(cacheKey);
-    if (pending) return pending;
   }
 
-  const job = resolveCfXLiveStreamSourceUncached(rawUrl, env)
-    .then((result) => {
-      const ttl = result.ok ? 45_000 : result.status === 404 ? 12_000 : 5_000;
-      cfXResolveCache.set(cacheKey, { result, expiresAt: Date.now() + ttl });
-      return result;
-    })
-    .finally(() => {
-      cfXResolveInFlight.delete(cacheKey);
-    });
-  cfXResolveInFlight.set(cacheKey, job);
-  return job;
+  const result = await resolveCfXLiveStreamSourceUncached(rawUrl, env);
+  const ttl = result.ok ? 45_000 : result.status === 404 ? 12_000 : 5_000;
+  cfXResolveCache.set(cacheKey, { result, expiresAt: Date.now() + ttl });
+  return result;
 }
 
 async function resolveCfLive1UpstreamMasterUrl(
@@ -3213,7 +3226,8 @@ async function resolveCfLive1UpstreamMasterUrl(
 async function handleCloudflareLiveApi(
   request: Request,
   url: URL,
-  env: WorkerEnv
+  env: WorkerEnv,
+  ctx?: CfExecutionContext
 ): Promise<Response | null> {
   const validStreamIds = getValidWorkerStreamIds();
   const method = request.method.toUpperCase();
@@ -3658,37 +3672,77 @@ async function handleCloudflareLiveApi(
         : { 'User-Agent': 'Mozilla/5.0' };
 
     try {
+      const instKey = `${sid}|${targetChildUrl}`;
+      const instCached = cfInstantiatedChildCache.get(instKey);
+      if (instCached && Date.now() - instCached.fetchedAtMs < 1_200) {
+        return new Response(method === 'HEAD' ? null : instCached.bodyText, {
+          status: 200,
+          headers: {
+            'content-type': 'application/vnd.apple.mpegurl; charset=utf-8',
+            'cache-control': 'no-store, no-cache, must-revalidate',
+          },
+        });
+      }
+
       const canCoalesceChild = !hlsMsn && !hlsPart;
       const cacheKey = `${isLive1Session ? 'live1' : evFlag}|${targetChildUrl}`;
-      let cachedEntry = canCoalesceChild ? cfChildPlaylistCache.get(cacheKey) : undefined;
-      if (cachedEntry && Date.now() - cachedEntry.fetchedAtMs >= CF_CHILD_PLAYLIST_TTL_MS) {
-        cachedEntry = undefined;
+      const staleEntry = canCoalesceChild ? cfChildPlaylistCache.get(cacheKey) : undefined;
+      let cachedEntry =
+        staleEntry && Date.now() - staleEntry.fetchedAtMs < CF_CHILD_PLAYLIST_TTL_MS
+          ? staleEntry
+          : undefined;
+
+      const edgeCache = canCoalesceChild ? getCfDefaultEdgeCache() : null;
+      const edgeCacheReq =
+        edgeCache && canCoalesceChild
+          ? new Request(
+              `${url.origin}/__cf_edge_cache/hls-child/${toBase64Url(SYNC_UTF8_ENCODER.encode(cacheKey))}`,
+              { method: 'GET' }
+            )
+          : null;
+
+      if (!cachedEntry && edgeCache && edgeCacheReq) {
+        try {
+          const edgeHit = await edgeCache.match(edgeCacheReq);
+          if (edgeHit) {
+            const parsedHit = (await edgeHit.json().catch(() => null)) as CfChildPlaylistEntry | null;
+            if (parsedHit && typeof parsedHit.normalizedChild === 'string') {
+              cachedEntry = parsedHit;
+              cfChildPlaylistCache.set(cacheKey, parsedHit);
+              trimCfSmallCache(cfChildPlaylistCache, 48);
+            }
+          }
+        } catch {
+          // Ignore Cache API read errors
+        }
       }
 
       if (!cachedEntry) {
-        let pending = canCoalesceChild ? cfChildPlaylistInFlight.get(cacheKey) : undefined;
-        if (!pending) {
-          pending = (async () => {
-            const cRes = await fetchWithCfTimeout(
-              targetChildUrl,
-              {
-                method: 'GET',
-                headers: childFetchHeaders,
-              },
-              8500
-            );
-            if (!cRes.ok) {
-              return {
-                ok: false as const,
-                status: cRes.status || 502,
-                reauth: cRes.status === 401 || cRes.status === 403 || cRes.status === 410,
-              };
-            }
+        let upstreamErrorStatus: number | null = null;
+        let upstreamReauth = false;
+        try {
+          const cRes = await fetchCfWithRetry(
+            targetChildUrl,
+            {
+              method: 'GET',
+              headers: childFetchHeaders,
+            },
+            8000,
+            1
+          );
+          if (!cRes.ok) {
+            upstreamErrorStatus = cRes.status || 502;
+            upstreamReauth = cRes.status === 401 || cRes.status === 403 || cRes.status === 410;
+          } else {
             const rawChild = await cRes.text();
             const stripEndList =
               isKickChild && isEventUrl && (await isCfKickChannelStillLive('hls2', env));
             const finalChildUrl = cRes.url || targetChildUrl;
-            const preTrimmedChild = trimCfLiveMediaPlaylist(rawChild);
+            const preTrimmedChild = trimCfLiveMediaPlaylist(
+              rawChild,
+              CF_MAX_LIVE_MEDIA_SEGMENTS,
+              stripEndList
+            );
             const normalizedChild = absolutizeCfMasterPlaylist(preTrimmedChild, finalChildUrl, {
               stripEndList,
             });
@@ -3712,27 +3766,45 @@ async function handleCloudflareLiveApi(
             if (canCoalesceChild) {
               cfChildPlaylistCache.set(cacheKey, entry);
               trimCfSmallCache(cfChildPlaylistCache, 48);
+              if (edgeCache && edgeCacheReq) {
+                const putPromise = edgeCache
+                  .put(
+                    edgeCacheReq,
+                    new Response(JSON.stringify(entry), {
+                      status: 200,
+                      headers: {
+                        'content-type': 'application/json',
+                        'cache-control': 'public, max-age=1, s-maxage=1',
+                      },
+                    })
+                  )
+                  .catch(() => {});
+                if (ctx?.waitUntil) ctx.waitUntil(putPromise);
+              }
             }
-            return { ok: true as const, entry };
-          })().finally(() => {
-            if (canCoalesceChild) {
-              cfChildPlaylistInFlight.delete(cacheKey);
+            cachedEntry = entry;
+          }
+        } catch {
+          upstreamErrorStatus = 502;
+        }
+
+        if (!cachedEntry) {
+          if (
+            !upstreamReauth &&
+            upstreamErrorStatus !== 404 &&
+            staleEntry &&
+            Date.now() - staleEntry.fetchedAtMs < CF_CHILD_STALE_FALLBACK_MS
+          ) {
+            cachedEntry = staleEntry;
+          } else {
+            const hdrs: Record<string, string> = { 'cache-control': 'no-store' };
+            if (upstreamReauth) {
+              hdrs['x-stream-reauth'] = '1';
+              hdrs['access-control-expose-headers'] = 'X-Stream-Reauth';
             }
-          });
-          if (canCoalesceChild) {
-            cfChildPlaylistInFlight.set(cacheKey, pending);
+            return new Response(null, { status: upstreamErrorStatus || 502, headers: hdrs });
           }
         }
-        const fetchResult = await pending;
-        if (!fetchResult.ok) {
-          const hdrs: Record<string, string> = { 'cache-control': 'no-store' };
-          if (fetchResult.reauth) {
-            hdrs['x-stream-reauth'] = '1';
-            hdrs['access-control-expose-headers'] = 'X-Stream-Reauth';
-          }
-          return new Response(null, { status: fetchResult.status, headers: hdrs });
-        }
-        cachedEntry = fetchResult.entry;
       }
 
       const responseBody =
@@ -3749,6 +3821,10 @@ async function handleCloudflareLiveApi(
                   true
                 )
             : cachedEntry.normalizedChild;
+      if (responseBody !== null) {
+        cfInstantiatedChildCache.set(instKey, { bodyText: responseBody, fetchedAtMs: Date.now() });
+        trimCfSmallCache(cfInstantiatedChildCache, 64);
+      }
       return new Response(responseBody, {
         status: 200,
         headers: {
@@ -3794,41 +3870,29 @@ async function handleCloudflareLiveApi(
           cachedKey = undefined;
         }
         if (!cachedKey) {
-          let pendingKey = cfKeyInFlight.get(realSegUrl);
-          if (!pendingKey) {
-            pendingKey = (async () => {
-              const kRes = await fetchWithCfTimeout(
-                realSegUrl,
-                { method: 'GET', headers: fetchHeaders },
-                10_000
-              );
-              if (!kRes.ok) {
-                return { ok: false as const, status: kRes.status || 502 };
-              }
-              const bytes = new Uint8Array(await kRes.arrayBuffer());
-              const entry: CfKeyCacheEntry = {
-                bytes,
-                contentType: kRes.headers.get('content-type') || 'application/octet-stream',
-                fetchedAtMs: Date.now(),
-              };
-              if (bytes.byteLength > 0 && bytes.byteLength <= 4096) {
-                cfKeyCache.set(realSegUrl, entry);
-                trimCfSmallCache(cfKeyCache, 64);
-              }
-              return { ok: true as const, entry };
-            })().finally(() => {
-              cfKeyInFlight.delete(realSegUrl);
-            });
-            cfKeyInFlight.set(realSegUrl, pendingKey);
-          }
-          const keyResult = await pendingKey;
-          if (!keyResult.ok) {
+          const kRes = await fetchCfWithRetry(
+            realSegUrl,
+            { method: 'GET', headers: fetchHeaders },
+            10_000,
+            1
+          );
+          if (!kRes.ok) {
             return new Response(null, {
-              status: keyResult.status,
+              status: kRes.status || 502,
               headers: { 'cache-control': 'no-store' },
             });
           }
-          cachedKey = keyResult.entry;
+          const bytes = new Uint8Array(await kRes.arrayBuffer());
+          const entry: CfKeyCacheEntry = {
+            bytes,
+            contentType: kRes.headers.get('content-type') || 'application/octet-stream',
+            fetchedAtMs: Date.now(),
+          };
+          if (bytes.byteLength > 0 && bytes.byteLength <= 4096) {
+            cfKeyCache.set(realSegUrl, entry);
+            trimCfSmallCache(cfKeyCache, 64);
+          }
+          cachedKey = entry;
         }
         return new Response(method === 'HEAD' ? null : cachedKey.bytes.slice().buffer, {
           status: 200,
@@ -3840,10 +3904,29 @@ async function handleCloudflareLiveApi(
         });
       }
 
-      const sRes = await fetchWithCfTimeout(
+      const edgeCache = !rangeHeader && method === 'GET' && !isXKey ? getCfDefaultEdgeCache() : null;
+      const segCacheReq = edgeCache
+        ? new Request(
+            `${url.origin}/__cf_edge_cache/hls-seg/${toBase64Url(await sha256Bytes(realSegUrl))}`,
+            { method: 'GET' }
+          )
+        : null;
+      if (edgeCache && segCacheReq) {
+        try {
+          const hit = await edgeCache.match(segCacheReq);
+          if (hit) {
+            return hit;
+          }
+        } catch {
+          // Ignore edge cache read error
+        }
+      }
+
+      const sRes = await fetchCfWithRetry(
         realSegUrl,
         { method: method === 'HEAD' ? 'HEAD' : 'GET', headers: fetchHeaders },
-        14000
+        14000,
+        1
       );
       if (!sRes.ok && sRes.status !== 206) {
         return new Response(null, {
@@ -3866,10 +3949,19 @@ async function handleCloudflareLiveApi(
       if (contentLength) outHeaders['content-length'] = contentLength;
       if (contentRange) outHeaders['content-range'] = contentRange;
       if (acceptRanges) outHeaders['accept-ranges'] = acceptRanges;
-      return new Response(method === 'HEAD' ? null : sRes.body, {
+      const outRes = new Response(method === 'HEAD' ? null : sRes.body, {
         status: sRes.status,
         headers: outHeaders,
       });
+      if (edgeCache && segCacheReq && sRes.status === 200 && method === 'GET') {
+        try {
+          const putPromise = edgeCache.put(segCacheReq, outRes.clone()).catch(() => {});
+          if (ctx?.waitUntil) ctx.waitUntil(putPromise);
+        } catch {
+          // Ignore edge cache write errors
+        }
+      }
+      return outRes;
     } catch {
       return jsonResp({ error: 'Upstream segment error' }, 502);
     }
@@ -3913,12 +4005,7 @@ async function handleCloudflareLiveApi(
           },
         });
       }
-      if (
-        !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,220}$/.test(relR) ||
-        relR.includes('..') ||
-        relR.startsWith('/') ||
-        isCfHlsPlaylistUri(relR)
-      ) {
+      if (!isSafeCfRelativeSegmentPath(relR)) {
         return jsonResp({ error: 'Invalid segment path' }, 400);
       }
       try {
@@ -4483,7 +4570,7 @@ function injectMetaTagsIntoHtml(html: string, tagsHtml: string): string {
 }
 
 export default {
-  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+  async fetch(request: Request, env: WorkerEnv, ctx?: CfExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const method = request.method.toUpperCase();
 
@@ -4493,7 +4580,7 @@ export default {
         if (proxied) {
           return proxied;
         }
-        const cfHandled = await handleCloudflareLiveApi(request, url, env);
+        const cfHandled = await handleCloudflareLiveApi(request, url, env, ctx);
         if (cfHandled) {
           return cfHandled;
         }

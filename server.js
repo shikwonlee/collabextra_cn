@@ -5347,7 +5347,7 @@ function buildXLiveKeyHeaders() {
   }
   return headers;
 }
-var SERVER_MAX_LIVE_MEDIA_SEGMENTS = 450;
+var SERVER_MAX_LIVE_MEDIA_SEGMENTS = 90;
 function isServerSegmentScopedTag(trimmedTag) {
   return trimmedTag.startsWith("#EXTINF:") || trimmedTag.startsWith("#EXT-X-BYTERANGE:") || trimmedTag === "#EXT-X-DISCONTINUITY" || trimmedTag.startsWith("#EXT-X-KEY:") || trimmedTag.startsWith("#EXT-X-MAP:") || trimmedTag.startsWith("#EXT-X-PROGRAM-DATE-TIME:") || trimmedTag.startsWith("#EXT-X-DATERANGE:") || trimmedTag === "#EXT-X-GAP" || trimmedTag.startsWith("#EXT-X-BITRATE:");
 }

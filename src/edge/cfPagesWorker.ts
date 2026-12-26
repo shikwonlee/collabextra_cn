@@ -461,6 +461,7 @@ async function proxyShareOrThumbApi(
 const cfMessagesByStream = new Map<string, LiveChatMessage[]>();
 let cfModerators: LiveChatModerator[] = [];
 const cfViewers = new Map<string, { streamId: string; lastSeen: number }>();
+let cfRtdbViewerDisabledUntil = 0;
 const cfRateLimit = new Map<string, number>();
 
 function getValidWorkerStreamIds(): Set<string> {
@@ -3058,7 +3059,7 @@ async function handleCloudflareLiveApi(
 
   if (url.pathname === '/api/viewers' && method === 'GET') {
     const dbUrl = getCfFirebaseDatabaseUrl(env);
-    if (dbUrl) {
+    if (dbUrl && Date.now() >= cfRtdbViewerDisabledUntil) {
       try {
         const res = await fetch(`${dbUrl}/live_viewer_counts_v2.json`, {
           signal: AbortSignal.timeout(3000),
@@ -3080,6 +3081,9 @@ async function handleCloudflareLiveApi(
           }
           return jsonResp({ counts });
         }
+        if (res.status === 404 || res.status === 401 || res.status === 403) {
+          cfRtdbViewerDisabledUntil = Date.now() + 5 * 60_000;
+        }
       } catch {
         // Fall through to worker memory
       }
@@ -3099,9 +3103,9 @@ async function handleCloudflareLiveApi(
     }
     cfViewers.set(viewerId, { streamId, lastSeen: Date.now() });
     const dbUrl = getCfFirebaseDatabaseUrl(env);
-    if (dbUrl) {
+    if (dbUrl && Date.now() >= cfRtdbViewerDisabledUntil) {
       try {
-        await fetch(
+        const beatRes = await fetch(
           `${dbUrl}/live_viewers_v2/${encodeURIComponent(streamId)}/${toCfRtdbKey(viewerId)}.json`,
           {
             method: 'PUT',
@@ -3110,22 +3114,26 @@ async function handleCloudflareLiveApi(
             signal: AbortSignal.timeout(3000),
           }
         );
-        const countsRes = await fetch(`${dbUrl}/live_viewer_counts_v2.json`, {
-          signal: AbortSignal.timeout(3000),
-        });
-        if (countsRes.ok) {
-          const raw = (await countsRes.json()) as Record<string, { c?: unknown }> | null;
-          const counts: Record<string, number> = {};
-          for (const id of validStreamIds) counts[id] = 0;
-          if (raw && typeof raw === 'object') {
-            for (const [sid, entry] of Object.entries(raw)) {
-              if (validStreamIds.has(sid) && entry && typeof entry.c === 'number' && entry.c >= 0) {
-                counts[sid] = Math.floor(entry.c);
+        if (beatRes.status === 404 || beatRes.status === 401 || beatRes.status === 403) {
+          cfRtdbViewerDisabledUntil = Date.now() + 5 * 60_000;
+        } else if (beatRes.ok) {
+          const countsRes = await fetch(`${dbUrl}/live_viewer_counts_v2.json`, {
+            signal: AbortSignal.timeout(3000),
+          });
+          if (countsRes.ok) {
+            const raw = (await countsRes.json()) as Record<string, { c?: unknown }> | null;
+            const counts: Record<string, number> = {};
+            for (const id of validStreamIds) counts[id] = 0;
+            if (raw && typeof raw === 'object') {
+              for (const [sid, entry] of Object.entries(raw)) {
+                if (validStreamIds.has(sid) && entry && typeof entry.c === 'number' && entry.c >= 0) {
+                  counts[sid] = Math.floor(entry.c);
+                }
               }
             }
+            if ((counts[streamId] ?? 0) === 0) counts[streamId] = 1;
+            return jsonResp({ counts });
           }
-          if ((counts[streamId] ?? 0) === 0) counts[streamId] = 1;
-          return jsonResp({ counts });
         }
       } catch {
         // Fall through to worker memory

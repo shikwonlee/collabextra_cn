@@ -1,4 +1,6 @@
+import type { RealtimeChannel } from '@supabase/supabase-js';
 import { getFirebaseDatabaseUrl, initFirebaseAnalytics } from '../lib/firebase';
+import { supabase } from '../lib/supabase';
 import {
   LiveChatMessage,
   LiveChatModerator,
@@ -580,6 +582,17 @@ let httpChatPollTimer: number | null = null;
 let httpCountsPollTimer: number | null = null;
 let httpViewerHeartbeatTimer: number | null = null;
 
+const SUPABASE_VIEWER_PRESENCE_CHANNEL = 'collabextra:live-viewers:v1';
+type SupabasePresenceStatus = 'idle' | 'connecting' | 'subscribed' | 'failed';
+let supabasePresenceChannel: RealtimeChannel | null = null;
+let supabasePresenceStatus: SupabasePresenceStatus = 'idle';
+let supabasePresenceTrackedStreamId: string | null = null;
+let supabasePresenceTrackingInFlight = false;
+let supabasePresenceFallbackTimer: number | null = null;
+let supabasePresenceRetryTimer: number | null = null;
+let supabasePresenceIdleCleanupTimer: number | null = null;
+let supabasePresenceCleanupListeners: (() => void) | null = null;
+
 const deletedMessageIdsByStream = new Map<string, Set<string>>();
 
 function recordClientDeletedMessageId(streamId: string, messageId: string): void {
@@ -657,20 +670,10 @@ function notifyCountListeners(): void {
   }
 }
 
-function stopFallbackTimers(): void {
-  if (rtdbChatCleanupFn) {
-    rtdbChatCleanupFn();
-    rtdbChatCleanupFn = null;
-  }
-  triggerRtdbChatSyncFn = null;
-  resetRtdbChatEtagFn = null;
+function stopViewerFallbackTimers(): void {
   if (rtdbViewerCleanupFn) {
     rtdbViewerCleanupFn();
     rtdbViewerCleanupFn = null;
-  }
-  if (httpChatPollTimer !== null) {
-    window.clearInterval(httpChatPollTimer);
-    httpChatPollTimer = null;
   }
   if (httpCountsPollTimer !== null) {
     window.clearInterval(httpCountsPollTimer);
@@ -679,6 +682,20 @@ function stopFallbackTimers(): void {
   if (httpViewerHeartbeatTimer !== null) {
     window.clearInterval(httpViewerHeartbeatTimer);
     httpViewerHeartbeatTimer = null;
+  }
+}
+
+function stopFallbackTimers(): void {
+  if (rtdbChatCleanupFn) {
+    rtdbChatCleanupFn();
+    rtdbChatCleanupFn = null;
+  }
+  triggerRtdbChatSyncFn = null;
+  resetRtdbChatEtagFn = null;
+  stopViewerFallbackTimers();
+  if (httpChatPollTimer !== null) {
+    window.clearInterval(httpChatPollTimer);
+    httpChatPollTimer = null;
   }
 }
 
@@ -1055,7 +1072,7 @@ function startRtdbViewerFallbacks(dbUrl: string): void {
     };
     if (countListeners.size > 0) {
       void pollCountsHttp();
-      httpCountsPollTimer = window.setInterval(() => void pollCountsHttp(), 60_000);
+      httpCountsPollTimer = window.setInterval(() => void pollCountsHttp(), 15_000);
     }
     if (activeWatchStreamId) {
       const sendBeatHttp = () => {
@@ -1080,7 +1097,7 @@ function startRtdbViewerFallbacks(dbUrl: string): void {
           .catch(() => {});
       };
       sendBeatHttp();
-      httpViewerHeartbeatTimer = window.setInterval(sendBeatHttp, 75_000);
+      httpViewerHeartbeatTimer = window.setInterval(sendBeatHttp, 30_000);
     }
   };
 
@@ -1176,8 +1193,9 @@ function startRtdbViewerFallbacks(dbUrl: string): void {
         return;
       }
       if (!res.ok) {
+        const permanentFailure = res.status === 404 || res.status === 401 || res.status === 403;
         consecutiveFailures += 1;
-        if (consecutiveFailures >= 2) {
+        if (permanentFailure || consecutiveFailures >= 2) {
           rtdbViewerUnavailable = true;
           startHttpViewerFallback();
         }
@@ -1272,6 +1290,9 @@ function startRtdbViewerFallbacks(dbUrl: string): void {
         const forceRefresh = isInitialForStream && current < 25;
         const jitter = forceRefresh ? 0 : current < 25 ? 200 : 1000 + Math.floor(Math.random() * 5000);
         void maybeRefreshSummary(streamId, jitter, forceRefresh);
+      } else if (res.status === 404 || res.status === 401 || res.status === 403) {
+        rtdbViewerUnavailable = true;
+        startHttpViewerFallback();
       }
     } catch {
       // Ignore transient heartbeat write failures
@@ -1324,65 +1345,282 @@ function startRtdbViewerFallbacks(dbUrl: string): void {
   };
 }
 
-function startStaticOrHttpFallbacks(): void {
-  stopFallbackTimers();
+function startLegacyViewerFallback(): void {
+  stopViewerFallbackTimers();
+  if (countListeners.size === 0 && !activeWatchStreamId) return;
 
   const dbUrl = getFirebaseDatabaseUrl();
   if (dbUrl) {
-    if (countListeners.size > 0 || activeWatchStreamId) {
-      startRtdbViewerFallbacks(dbUrl);
-    }
-  } else {
-    // Fallback HTTP count polling only if Firebase RTDB URL is unavailable
-    const pollCounts = async () => {
-      if (document.visibilityState === 'hidden') return;
-      try {
-        const data = await fetchJsonWithBackendFallback<{ counts?: Record<string, number> }>(
-          '/api/viewers',
-          { method: 'GET' }
-        );
-        if (data?.counts && typeof data.counts === 'object') {
-          latestCounts = data.counts;
-          notifyCountListeners();
-        }
-      } catch {
-        // Ignore transient poll errors
-      }
-    };
-
-    if (countListeners.size > 0) {
-      void pollCounts();
-      httpCountsPollTimer = window.setInterval(() => {
-        void pollCounts();
-      }, 60_000);
-    }
-
-    if (activeWatchStreamId) {
-      const sendBeat = () => {
-        if (document.visibilityState === 'hidden' || !activeWatchStreamId) return;
-        void fetchJsonWithBackendFallback<{ counts?: Record<string, number> }>(
-          '/api/viewers/heartbeat',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              streamId: activeWatchStreamId,
-              viewerId: TAB_SOCKET_ID,
-            }),
-          }
-        )
-          .then((data) => {
-            if (data?.counts) {
-              latestCounts = data.counts;
-              notifyCountListeners();
-            }
-          })
-          .catch(() => {});
-      };
-      sendBeat();
-      httpViewerHeartbeatTimer = window.setInterval(sendBeat, 75_000);
-    }
+    startRtdbViewerFallbacks(dbUrl);
+    return;
   }
+
+  const pollCounts = async () => {
+    if (document.visibilityState === 'hidden') return;
+    try {
+      const data = await fetchJsonWithBackendFallback<{ counts?: Record<string, number> }>(
+        '/api/viewers',
+        { method: 'GET' }
+      );
+      if (data?.counts && typeof data.counts === 'object') {
+        latestCounts = data.counts;
+        notifyCountListeners();
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  };
+
+  if (countListeners.size > 0) {
+    void pollCounts();
+    httpCountsPollTimer = window.setInterval(() => {
+      void pollCounts();
+    }, 15_000);
+  }
+
+  if (activeWatchStreamId) {
+    const sendBeat = () => {
+      if (document.visibilityState === 'hidden' || !activeWatchStreamId) return;
+      void fetchJsonWithBackendFallback<{ counts?: Record<string, number> }>(
+        '/api/viewers/heartbeat',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            streamId: activeWatchStreamId,
+            viewerId: TAB_SOCKET_ID,
+          }),
+        }
+      )
+        .then((data) => {
+          if (data?.counts) {
+            latestCounts = data.counts;
+            notifyCountListeners();
+          }
+        })
+        .catch(() => {});
+    };
+    sendBeat();
+    httpViewerHeartbeatTimer = window.setInterval(sendBeat, 30_000);
+  }
+}
+
+function applySupabasePresenceCounts(): void {
+  if (!supabasePresenceChannel || supabasePresenceStatus !== 'subscribed') return;
+  const state = supabasePresenceChannel.presenceState<{ streamId?: unknown }>();
+  const nextCounts: Record<string, number> = {};
+  for (const entries of Object.values(state)) {
+    if (!Array.isArray(entries) || entries.length === 0) continue;
+    const latest = entries[entries.length - 1];
+    const sid = typeof latest?.streamId === 'string' ? latest.streamId.trim() : '';
+    if (!sid) continue;
+    nextCounts[sid] = (nextCounts[sid] ?? 0) + 1;
+  }
+  if (activeWatchStreamId && watchTokens.size > 0 && (nextCounts[activeWatchStreamId] ?? 0) < 1) {
+    nextCounts[activeWatchStreamId] = 1;
+  }
+  latestCounts = nextCounts;
+  notifyCountListeners();
+}
+
+async function syncSupabasePresenceTrack(): Promise<void> {
+  if (supabasePresenceTrackingInFlight) return;
+  supabasePresenceTrackingInFlight = true;
+  try {
+    while (supabasePresenceChannel && supabasePresenceStatus === 'subscribed') {
+      const targetStreamId = watchTokens.size > 0 ? activeWatchStreamId : null;
+      if (supabasePresenceTrackedStreamId === targetStreamId) break;
+      const channel = supabasePresenceChannel;
+      if (targetStreamId) {
+        const res = await channel.track({ streamId: targetStreamId, trackedAt: Date.now() });
+        if (supabasePresenceChannel !== channel || supabasePresenceStatus !== 'subscribed') break;
+        if (res === 'ok') {
+          supabasePresenceTrackedStreamId = targetStreamId;
+        } else {
+          break;
+        }
+      } else {
+        await channel.untrack();
+        if (supabasePresenceChannel !== channel || supabasePresenceStatus !== 'subscribed') break;
+        supabasePresenceTrackedStreamId = null;
+      }
+      applySupabasePresenceCounts();
+    }
+  } catch {
+    // Ignore transient presence track errors; retry on next state change or sync
+  } finally {
+    supabasePresenceTrackingInFlight = false;
+  }
+}
+
+function teardownSupabaseViewerPresence(): void {
+  if (supabasePresenceFallbackTimer !== null) {
+    window.clearTimeout(supabasePresenceFallbackTimer);
+    supabasePresenceFallbackTimer = null;
+  }
+  if (supabasePresenceRetryTimer !== null) {
+    window.clearTimeout(supabasePresenceRetryTimer);
+    supabasePresenceRetryTimer = null;
+  }
+  if (supabasePresenceIdleCleanupTimer !== null) {
+    window.clearTimeout(supabasePresenceIdleCleanupTimer);
+    supabasePresenceIdleCleanupTimer = null;
+  }
+  if (supabasePresenceCleanupListeners) {
+    supabasePresenceCleanupListeners();
+    supabasePresenceCleanupListeners = null;
+  }
+  const ch = supabasePresenceChannel;
+  supabasePresenceChannel = null;
+  supabasePresenceStatus = 'idle';
+  supabasePresenceTrackedStreamId = null;
+  if (ch) {
+    void ch
+      .untrack()
+      .catch(() => {})
+      .finally(() => {
+        void supabase.removeChannel(ch);
+      });
+  }
+}
+
+function ensureSupabaseViewerPresence(): void {
+  if (typeof window === 'undefined') return;
+  if (supabasePresenceIdleCleanupTimer !== null) {
+    window.clearTimeout(supabasePresenceIdleCleanupTimer);
+    supabasePresenceIdleCleanupTimer = null;
+  }
+  if (countListeners.size === 0 && watchTokens.size === 0) return;
+
+  if (supabasePresenceStatus === 'subscribed' && supabasePresenceChannel) {
+    void syncSupabasePresenceTrack();
+    return;
+  }
+  if (supabasePresenceChannel && supabasePresenceStatus === 'connecting') {
+    return;
+  }
+
+  if (supabasePresenceRetryTimer !== null) {
+    window.clearTimeout(supabasePresenceRetryTimer);
+    supabasePresenceRetryTimer = null;
+  }
+  if (supabasePresenceFallbackTimer !== null) {
+    window.clearTimeout(supabasePresenceFallbackTimer);
+  }
+
+  supabasePresenceStatus = 'connecting';
+  supabasePresenceTrackedStreamId = null;
+
+  // If Supabase Realtime takes too long (e.g. blocked WS network), fall back cleanly until it connects
+  supabasePresenceFallbackTimer = window.setTimeout(() => {
+    supabasePresenceFallbackTimer = null;
+    if (supabasePresenceStatus !== 'subscribed' && (countListeners.size > 0 || watchTokens.size > 0)) {
+      if (!wsConnected) {
+        startLegacyViewerFallback();
+      } else {
+        syncSubscriptionsOverWs();
+      }
+    }
+  }, 5000);
+
+  const channel = supabase.channel(SUPABASE_VIEWER_PRESENCE_CHANNEL, {
+    config: {
+      presence: {
+        key: TAB_SOCKET_ID,
+      },
+    },
+  });
+  supabasePresenceChannel = channel;
+
+  const onUnload = () => {
+    if (supabasePresenceChannel === channel && supabasePresenceTrackedStreamId) {
+      supabasePresenceTrackedStreamId = null;
+      void channel.untrack().catch(() => {});
+    }
+  };
+  const onOnline = () => {
+    if (supabasePresenceChannel === channel && supabasePresenceStatus === 'subscribed') {
+      void syncSupabasePresenceTrack();
+      applySupabasePresenceCounts();
+    }
+  };
+  window.addEventListener('pagehide', onUnload);
+  window.addEventListener('beforeunload', onUnload);
+  window.addEventListener('online', onOnline);
+
+  const cleanupDomListeners = () => {
+    window.removeEventListener('pagehide', onUnload);
+    window.removeEventListener('beforeunload', onUnload);
+    window.removeEventListener('online', onOnline);
+  };
+  if (supabasePresenceCleanupListeners) {
+    supabasePresenceCleanupListeners();
+  }
+  supabasePresenceCleanupListeners = cleanupDomListeners;
+
+  channel.on('presence', { event: 'sync' }, () => {
+    if (supabasePresenceChannel !== channel) return;
+    applySupabasePresenceCounts();
+  });
+
+  channel.subscribe((status) => {
+    if (supabasePresenceChannel !== channel) return;
+    if (status === 'SUBSCRIBED') {
+      if (supabasePresenceFallbackTimer !== null) {
+        window.clearTimeout(supabasePresenceFallbackTimer);
+        supabasePresenceFallbackTimer = null;
+      }
+      supabasePresenceStatus = 'subscribed';
+      stopViewerFallbackTimers();
+      void syncSupabasePresenceTrack();
+      applySupabasePresenceCounts();
+      return;
+    }
+
+    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+      if (supabasePresenceFallbackTimer !== null) {
+        window.clearTimeout(supabasePresenceFallbackTimer);
+        supabasePresenceFallbackTimer = null;
+      }
+      cleanupDomListeners();
+      if (supabasePresenceCleanupListeners === cleanupDomListeners) {
+        supabasePresenceCleanupListeners = null;
+      }
+      supabasePresenceChannel = null;
+      supabasePresenceStatus = 'failed';
+      supabasePresenceTrackedStreamId = null;
+      void supabase.removeChannel(channel);
+
+      if (countListeners.size > 0 || watchTokens.size > 0) {
+        if (!wsConnected) {
+          startLegacyViewerFallback();
+        } else {
+          syncSubscriptionsOverWs();
+        }
+        if (supabasePresenceRetryTimer === null) {
+          supabasePresenceRetryTimer = window.setTimeout(() => {
+            supabasePresenceRetryTimer = null;
+            if (countListeners.size > 0 || watchTokens.size > 0) {
+              ensureSupabaseViewerPresence();
+            }
+          }, 15_000);
+        }
+      }
+    }
+  });
+}
+
+function startStaticOrHttpFallbacks(): void {
+  stopFallbackTimers();
+
+  if (
+    (countListeners.size > 0 || activeWatchStreamId) &&
+    supabasePresenceStatus === 'failed'
+  ) {
+    startLegacyViewerFallback();
+  }
+
+  const dbUrl = getFirebaseDatabaseUrl();
 
   if (!activeChatSub) return;
 
@@ -1918,8 +2156,10 @@ async function ensureLiveWebSocket(): Promise<void> {
         };
 
         if (msg.type === 'viewer_counts' && msg.counts) {
-          latestCounts = msg.counts;
-          notifyCountListeners();
+          if (supabasePresenceStatus !== 'subscribed' && supabasePresenceStatus !== 'connecting') {
+            latestCounts = msg.counts;
+            notifyCountListeners();
+          }
         } else if (
           msg.type === 'chat_init' &&
           activeChatSub &&
@@ -1991,6 +2231,16 @@ async function ensureLiveWebSocket(): Promise<void> {
 }
 
 function cleanupConnectionIfIdle(): void {
+  if (countListeners.size === 0 && watchTokens.size === 0) {
+    if (supabasePresenceIdleCleanupTimer === null && (supabasePresenceChannel || supabasePresenceRetryTimer !== null)) {
+      supabasePresenceIdleCleanupTimer = window.setTimeout(() => {
+        supabasePresenceIdleCleanupTimer = null;
+        if (countListeners.size === 0 && watchTokens.size === 0) {
+          teardownSupabaseViewerPresence();
+        }
+      }, 250);
+    }
+  }
   if (countListeners.size > 0 || watchTokens.size > 0 || activeChatSub) {
     return;
   }
@@ -2015,15 +2265,16 @@ function cleanupConnectionIfIdle(): void {
 }
 
 // ---------------------------------------------------------------------------
-// Public API: Viewer Counter (1,000+ viewers, 0 Supabase / CF free-tier drain)
+// Public API: Viewer Counter (Global Supabase Realtime Presence + WS/HTTP fallback)
 // ---------------------------------------------------------------------------
 
 export function subscribeRealtimeLiveViewerCounts(listener: CountsListener): () => void {
   countListeners.add(listener);
   listener(latestCounts);
+  ensureSupabaseViewerPresence();
   if (wsConnected) {
     sendWsPayload({ type: 'subscribe_counts' });
-  } else {
+  } else if (supabasePresenceStatus === 'failed') {
     void ensureLiveWebSocket();
   }
 
@@ -2037,9 +2288,14 @@ export function trackRealtimeLiveWatcher(streamId: string): () => void {
   const token = Symbol(streamId);
   watchTokens.add(token);
   activeWatchStreamId = streamId;
+  if ((latestCounts[streamId] ?? 0) < 1) {
+    latestCounts = { ...latestCounts, [streamId]: 1 };
+    notifyCountListeners();
+  }
+  ensureSupabaseViewerPresence();
   if (wsConnected) {
     sendWsPayload({ type: 'watch', streamId, viewerId: TAB_SOCKET_ID });
-  } else {
+  } else if (supabasePresenceStatus === 'failed') {
     void ensureLiveWebSocket();
     if (!wsConnecting && rtdbViewerCleanupFn) {
       const dbUrl = getFirebaseDatabaseUrl();
@@ -2052,11 +2308,14 @@ export function trackRealtimeLiveWatcher(streamId: string): () => void {
     if (watchTokens.size === 0) {
       const prevStream = activeWatchStreamId;
       activeWatchStreamId = null;
+      if (supabasePresenceStatus === 'subscribed') {
+        void syncSupabasePresenceTrack();
+      }
       if (wsConnected) {
         sendWsPayload({ type: 'unwatch', viewerId: TAB_SOCKET_ID });
-      } else {
+      } else if (rtdbPresenceStreamId && prevStream) {
         const dbUrl = getFirebaseDatabaseUrl();
-        if (dbUrl && prevStream) {
+        if (dbUrl) {
           sendRtdbPresenceDelete(dbUrl, prevStream, true);
           rtdbPresenceStreamId = null;
         }

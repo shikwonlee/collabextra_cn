@@ -2552,15 +2552,37 @@ export function DashShakaPlayer({
   const syncTracksFromPlayer = useCallback((applyInitialDefault = false) => {
     const hls = hlsRef.current;
     if (hls) {
+      const maxTaggedHeight = hls.levels.reduce(
+        (max, l) => (typeof l.height === 'number' && l.height > max ? l.height : max),
+        0
+      );
+      const maxTaggedBitrate = hls.levels.reduce(
+        (max, l) =>
+          typeof l.height === 'number' && l.height > 0 && (l.bitrate ?? 0) > max
+            ? (l.bitrate ?? 0)
+            : max,
+        0
+      );
+      const resolveLevelHeight = (lvl: (typeof hls.levels)[number]): number => {
+        if (typeof lvl.height === 'number' && lvl.height > 0) return lvl.height;
+        if (typeof lvl.width === 'number' && lvl.width >= 1900) return 1080;
+        if (hls.levels.length === 1 && (videoRef.current?.videoHeight ?? 0) > 0) {
+          return videoRef.current!.videoHeight;
+        }
+        if (
+          maxTaggedHeight > 0 &&
+          maxTaggedHeight < 1080 &&
+          ((lvl.bitrate ?? 0) > maxTaggedBitrate || (lvl.bitrate ?? 0) >= 2_800_000)
+        ) {
+          return 1080;
+        }
+        return 0;
+      };
+
       const seenHeights = new Set<number>();
       const parsed: QualityOption[] = [];
       for (const lvl of hls.levels) {
-        const h =
-          typeof lvl.height === 'number' && lvl.height > 0
-            ? lvl.height
-            : hls.levels.length === 1 && (videoRef.current?.videoHeight ?? 0) > 0
-              ? videoRef.current!.videoHeight
-              : 0;
+        const h = resolveLevelHeight(lvl);
         if (h > 0 && !seenHeights.has(h)) {
           seenHeights.add(h);
           parsed.push({ height: h, label: `${h}p` });
@@ -2570,13 +2592,13 @@ export function DashShakaPlayer({
       setQualities(parsed);
       if (parsed.length > 0 && applyInitialDefault && preferredHeightRef.current !== -1) {
         const targetHeight = preferredHeightRef.current;
-        let bestIdx = hls.levels.findIndex((l) => l.height === targetHeight);
-        if (bestIdx < 0) bestIdx = hls.levels.findIndex((l) => l.height === 1080);
+        let bestIdx = hls.levels.findIndex((l) => resolveLevelHeight(l) === targetHeight);
+        if (bestIdx < 0) bestIdx = hls.levels.findIndex((l) => resolveLevelHeight(l) === 1080);
         if (bestIdx < 0) {
           let maxH = -1;
           let maxB = -1;
           hls.levels.forEach((l, idx) => {
-            const h = l.height ?? 0;
+            const h = resolveLevelHeight(l);
             const b = l.bitrate ?? 0;
             if (h > maxH || (h === maxH && b > maxB)) {
               maxH = h;
@@ -2587,7 +2609,7 @@ export function DashShakaPlayer({
         }
         if (bestIdx >= 0) {
           hls.currentLevel = bestIdx;
-          setSelectedQuality(hls.levels[bestIdx].height || parsed[0].height);
+          setSelectedQuality(resolveLevelHeight(hls.levels[bestIdx]) || parsed[0].height);
         }
       }
       return;
@@ -3846,15 +3868,32 @@ export function DashShakaPlayer({
           revealControls();
           return;
         }
+        const maxTaggedHeight = hls.levels.reduce(
+          (max, l) => (typeof l.height === 'number' && l.height > max ? l.height : max),
+          0
+        );
+        const maxTaggedBitrate = hls.levels.reduce(
+          (max, l) =>
+            typeof l.height === 'number' && l.height > 0 && (l.bitrate ?? 0) > max
+              ? (l.bitrate ?? 0)
+              : max,
+          0
+        );
         let bestIdx = -1;
         let bestBitrate = -1;
         hls.levels.forEach((lvl, idx) => {
           const h =
             typeof lvl.height === 'number' && lvl.height > 0
               ? lvl.height
-              : hls.levels.length === 1 && (videoRef.current?.videoHeight ?? 0) > 0
-                ? videoRef.current!.videoHeight
-                : 0;
+              : typeof lvl.width === 'number' && lvl.width >= 1900
+                ? 1080
+                : hls.levels.length === 1 && (videoRef.current?.videoHeight ?? 0) > 0
+                  ? videoRef.current!.videoHeight
+                  : maxTaggedHeight > 0 &&
+                      maxTaggedHeight < 1080 &&
+                      ((lvl.bitrate ?? 0) > maxTaggedBitrate || (lvl.bitrate ?? 0) >= 2_800_000)
+                    ? 1080
+                    : 0;
           if (h === targetHeight && (lvl.bitrate ?? 0) > bestBitrate) {
             bestBitrate = lvl.bitrate ?? 0;
             bestIdx = idx;

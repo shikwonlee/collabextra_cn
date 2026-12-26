@@ -1336,7 +1336,7 @@ function unsealCfUrlTokenSync(token: string, sid: string, env: WorkerEnv): strin
   return SYNC_UTF8_DECODER.decode(plain);
 }
 
-const CF_MAX_LIVE_MEDIA_SEGMENTS = 450;
+const CF_MAX_LIVE_MEDIA_SEGMENTS = 10_800;
 
 function isCfSegmentScopedTag(trimmedTag: string): boolean {
   return (
@@ -1501,34 +1501,55 @@ function absolutizeCfMasterPlaylist(
   options?: { stripEndList?: boolean }
 ): string {
   const stripEndList = Boolean(options?.stripEndList);
+  let baseDirPrefix = '';
+  try {
+    baseDirPrefix = new URL('.', masterBaseUrl).toString();
+  } catch {
+    baseDirPrefix = '';
+  }
   const resolveUri = (rawUri: string) => {
     if (rawUri.startsWith('https://') || rawUri.startsWith('http://')) return rawUri;
+    if (
+      baseDirPrefix &&
+      rawUri.length > 0 &&
+      rawUri.charCodeAt(0) !== 47 &&
+      rawUri.charCodeAt(0) !== 46 &&
+      !rawUri.includes(':') &&
+      !rawUri.includes('?') &&
+      !rawUri.includes('#')
+    ) {
+      return baseDirPrefix + rawUri;
+    }
     try {
       return new URL(rawUri, masterBaseUrl).toString();
     } catch {
       return rawUri;
     }
   };
-  const out: string[] = [];
-  for (const line of manifestText.split(/\r?\n/)) {
+  const lines = manifestText.indexOf('\r') >= 0 ? manifestText.split(/\r?\n/) : manifestText.split('\n');
+  const out: string[] = new Array(lines.length);
+  let outLen = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     const trimmed = line.trim();
     if (!trimmed) {
-      out.push(line);
+      out[outLen++] = line;
       continue;
     }
-    if (trimmed.startsWith('#')) {
+    if (trimmed.charCodeAt(0) === 35) {
       if (stripEndList && trimmed === '#EXT-X-ENDLIST') {
         continue;
       }
       if (!trimmed.includes('URI="')) {
-        out.push(line);
+        out[outLen++] = line;
         continue;
       }
-      out.push(line.replace(/URI="([^"]+)"/g, (_m, rawUri: string) => `URI="${resolveUri(rawUri)}"`));
+      out[outLen++] = line.replace(/URI="([^"]+)"/g, (_m, rawUri: string) => `URI="${resolveUri(rawUri)}"`);
       continue;
     }
-    out.push(resolveUri(trimmed));
+    out[outLen++] = resolveUri(trimmed);
   }
+  out.length = outLen;
   return out.join('\n');
 }
 
@@ -2365,6 +2386,29 @@ function isCfHlsPlaylistUri(rawUrl: string): boolean {
   return clean.endsWith('.m3u8');
 }
 
+function buildCfMasterChildProxyUrl(
+  rawChildUrl: string,
+  sid: string,
+  idx: number,
+  evFlag: '0' | '1',
+  childExp: number,
+  sealTokens: boolean,
+  env: WorkerEnv,
+  signKey: Uint8Array
+): string {
+  const encodedU = sealTokens
+    ? sealCfUrlTokenSync(rawChildUrl, sid, env)
+    : toBase64Url(SYNC_UTF8_ENCODER.encode(rawChildUrl));
+  if (encodedU.length <= 600) {
+    const resKey = `pd|${evFlag}|${encodedU}`;
+    const sig = signCfStreamTokenSync(sid, 'hls', resKey, childExp, env, signKey);
+    return `/api/s/hls/${sid}/d/${encodedU}/${evFlag}/${childExp}/${sig}/p/${idx}.m3u8`;
+  }
+  const resKey = `p/${idx}|${evFlag}|${encodedU}`;
+  const sig = signCfStreamTokenSync(sid, 'hls', resKey, childExp, env, signKey);
+  return `/api/s/hls/${sid}/p/${idx}.m3u8?u=${encodeURIComponent(encodedU)}&ev=${evFlag}&exp=${childExp}&sig=${sig}`;
+}
+
 function rewriteCfMasterWithStatelessChildProxy(
   normalizedMaster: string,
   sid: string,
@@ -2372,8 +2416,10 @@ function rewriteCfMasterWithStatelessChildProxy(
   env: WorkerEnv,
   longTtl = false
 ): string {
-  const childExp = Date.now() + (longTtl ? 6 : 2) * 60 * 60_000;
-  const evFlag = isEventPlayback ? '1' : '0';
+  // Bucket expiry on 1-hour boundaries so segment/playlist paths stay identical across master refreshes
+  const childExp =
+    Math.ceil((Date.now() + (longTtl ? 6 : 2) * 60 * 60_000) / 3_600_000) * 3_600_000;
+  const evFlag: '0' | '1' = isEventPlayback ? '1' : '0';
   const sealTokens = sid.startsWith('live1_') || sid.startsWith('ext_');
   const signKey = getCfStreamSignKeySync(env);
   const lines = normalizedMaster.split(/\r?\n/);
@@ -2397,13 +2443,17 @@ function rewriteCfMasterWithStatelessChildProxy(
         for (const m of uriMatches) {
           const rawUri = m[1];
           if (/^https?:\/\//i.test(rawUri) && isCfHlsPlaylistUri(rawUri)) {
-            const encodedU = sealTokens
-              ? sealCfUrlTokenSync(rawUri, sid, env)
-              : toBase64Url(SYNC_UTF8_ENCODER.encode(rawUri));
             const idx = variantIdx++;
-            const resKey = `p/${idx}|${evFlag}|${encodedU}`;
-            const sig = signCfStreamTokenSync(sid, 'hls', resKey, childExp, env, signKey);
-            const proxied = `/api/s/hls/${sid}/p/${idx}.m3u8?u=${encodeURIComponent(encodedU)}&ev=${evFlag}&exp=${childExp}&sig=${sig}`;
+            const proxied = buildCfMasterChildProxyUrl(
+              rawUri,
+              sid,
+              idx,
+              evFlag,
+              childExp,
+              sealTokens,
+              env,
+              signKey
+            );
             rewrittenLine = rewrittenLine.replace(`URI="${rawUri}"`, `URI="${proxied}"`);
           }
         }
@@ -2414,14 +2464,18 @@ function rewriteCfMasterWithStatelessChildProxy(
       continue;
     }
     if (/^https?:\/\//i.test(trimmed)) {
-      const encodedU = sealTokens
-        ? sealCfUrlTokenSync(trimmed, sid, env)
-        : toBase64Url(SYNC_UTF8_ENCODER.encode(trimmed));
       const idx = variantIdx++;
-      const resKey = `p/${idx}|${evFlag}|${encodedU}`;
-      const sig = signCfStreamTokenSync(sid, 'hls', resKey, childExp, env, signKey);
       output.push(
-        `/api/s/hls/${sid}/p/${idx}.m3u8?u=${encodeURIComponent(encodedU)}&ev=${evFlag}&exp=${childExp}&sig=${sig}`
+        buildCfMasterChildProxyUrl(
+          trimmed,
+          sid,
+          idx,
+          evFlag,
+          childExp,
+          sealTokens,
+          env,
+          signKey
+        )
       );
     } else {
       output.push(line);
@@ -2430,68 +2484,101 @@ function rewriteCfMasterWithStatelessChildProxy(
   return output.join('\n');
 }
 
-function rewriteCfOriginRestrictedChildPlaylist(
-  normalizedChild: string,
-  sid: string,
-  env: WorkerEnv,
-  proxyAllSegments = false
-): string {
-  const trimmedChild = trimCfLiveMediaPlaylist(normalizedChild);
-  // 1-hour bucket keeps #EXT-X-KEY, #EXT-X-MAP, and DVR segment URLs identical across reloads
-  const segExp = Math.ceil((Date.now() + 6 * 60 * 60_000) / 3_600_000) * 3_600_000;
-  const sealTokens = sid.startsWith('live1_') || sid.startsWith('ext_');
-  const signKey = getCfStreamSignKeySync(env);
-  const sealedDirCache = new Map<string, string>();
-  const isSafeRelMediaSegment = (relPath: string): boolean =>
-    /^[A-Za-z0-9][A-Za-z0-9._/-]{0,220}$/.test(relPath) &&
-    !relPath.includes('..') &&
-    !relPath.startsWith('/') &&
-    !isCfHlsPlaylistUri(relPath);
+const CF_SAFE_REL_PATH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,220}$/;
 
-  const signSeg = (absSegUrl: string, allowBaseCompaction = true): string => {
-    if (allowBaseCompaction && sealTokens) {
-      const qIdx = absSegUrl.indexOf('?');
-      if (qIdx < 0) {
-        const lastSlash = absSegUrl.lastIndexOf('/');
-        if (lastSlash > 8) {
-          const baseUrl = absSegUrl.slice(0, lastSlash + 1);
-          const relPath = absSegUrl.slice(lastSlash + 1);
-          if (isSafeRelMediaSegment(relPath)) {
-            let suffix = sealedDirCache.get(baseUrl);
-            if (!suffix) {
-              const sealedDir = sealCfUrlTokenSync(baseUrl, sid, env);
-              const sig = signCfStreamTokenSync(
-                sid,
-                'hls',
-                `segdir|${sealedDir}`,
-                segExp,
-                env,
-                signKey
-              );
-              suffix = `&d=${encodeURIComponent(sealedDir)}&exp=${segExp}&sig=${sig}`;
-              sealedDirCache.set(baseUrl, suffix);
-            }
-            return `/api/s/hls/${sid}/seg?r=${encodeURIComponent(relPath)}${suffix}`;
-          }
-        }
-      }
+function isFastSimpleRelSegment(s: string): boolean {
+  const len = s.length;
+  if (len === 0 || len > 220) return false;
+  const c0 = s.charCodeAt(0);
+  const firstOk =
+    (c0 >= 48 && c0 <= 57) || (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122);
+  if (!firstOk) return false;
+  let prevDot = false;
+  for (let i = 1; i < len; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c === 46) {
+      if (prevDot) return false;
+      prevDot = true;
+    } else {
+      prevDot = false;
+      const ok =
+        (c >= 48 && c <= 57) ||
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        c === 95 ||
+        c === 45;
+      if (!ok) return false;
     }
-    const encodedU = sealTokens
-      ? sealCfUrlTokenSync(absSegUrl, sid, env)
-      : toBase64Url(SYNC_UTF8_ENCODER.encode(absSegUrl));
-    const sig = signCfStreamTokenSync(sid, 'hls', `seg|${encodedU}`, segExp, env, signKey);
-    return `/api/s/hls/${sid}/seg?u=${encodeURIComponent(encodedU)}&exp=${segExp}&sig=${sig}`;
+  }
+  return !s.endsWith('.m3u8');
+}
+
+function isOriginRestrictedCfUrlCached(
+  rawUrl: string,
+  cache: Map<string, boolean>
+): boolean {
+  const schemeIdx = rawUrl.indexOf('://');
+  if (schemeIdx <= 0) return false;
+  const slashIdx = rawUrl.indexOf('/', schemeIdx + 3);
+  const originKey = slashIdx > 0 ? rawUrl.slice(0, slashIdx) : rawUrl;
+  let allowed = cache.get(originKey);
+  if (allowed === undefined) {
+    allowed = isOriginRestrictedCfHlsHost(rawUrl);
+    cache.set(originKey, allowed);
+  }
+  return allowed;
+}
+
+interface CfCompiledChildTemplate {
+  templateText: string;
+  dirBases: string[];
+  fullUrls: string[];
+}
+
+function compileCfChildPlaylistTemplate(
+  normalizedChild: string,
+  proxyAllSegments = false
+): CfCompiledChildTemplate {
+  const dirBases: string[] = [];
+  const dirTokenByBase = new Map<string, string>();
+  const fullUrls: string[] = [];
+  const fullTokenByUrl = new Map<string, string>();
+  const originCache = new Map<string, boolean>();
+
+  const allocDirToken = (baseUrl: string): string => {
+    let tok = dirTokenByBase.get(baseUrl);
+    if (!tok) {
+      tok = `\x01D${dirBases.length}\x01`;
+      dirBases.push(baseUrl);
+      dirTokenByBase.set(baseUrl, tok);
+    }
+    return tok;
   };
 
-  const lines = trimmedChild.split(/\r?\n/);
-  const output: string[] = [];
-  for (const line of lines) {
+  const allocFullToken = (absUrl: string): string => {
+    let tok = fullTokenByUrl.get(absUrl);
+    if (!tok) {
+      tok = `\x01U${fullUrls.length}\x01`;
+      fullUrls.push(absUrl);
+      fullTokenByUrl.set(absUrl, tok);
+    }
+    return tok;
+  };
+
+  const lines =
+    normalizedChild.indexOf('\r') >= 0
+      ? normalizedChild.split(/\r?\n/)
+      : normalizedChild.split('\n');
+  const output: string[] = new Array(lines.length);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     const trimmed = line.trim();
     if (!trimmed) {
-      output.push(line);
+      output[i] = line;
       continue;
     }
-    if (trimmed.startsWith('#')) {
+    if (trimmed.charCodeAt(0) === 35) {
       const isPlaylistTag =
         trimmed.startsWith('#EXT-X-MEDIA') ||
         trimmed.startsWith('#EXT-X-I-FRAME-STREAM-INF') ||
@@ -2502,30 +2589,322 @@ function rewriteCfOriginRestrictedChildPlaylist(
         for (const m of uriMatches) {
           const rawUri = m[1];
           if (
-            /^https?:\/\//i.test(rawUri) &&
-            (proxyAllSegments || isOriginRestrictedCfHlsHost(rawUri) || isXLiveVideoKeyCfUrl(rawUri))
+            (rawUri.startsWith('https://') || rawUri.startsWith('http://')) &&
+            (proxyAllSegments ||
+              isOriginRestrictedCfUrlCached(rawUri, originCache) ||
+              isXLiveVideoKeyCfUrl(rawUri))
           ) {
-            const proxied = signSeg(rawUri, false);
-            rewrittenLine = rewrittenLine.replace(`URI="${rawUri}"`, `URI="${proxied}"`);
+            rewrittenLine = rewrittenLine.replace(
+              `URI="${rawUri}"`,
+              `URI="${allocFullToken(rawUri)}"`
+            );
           }
         }
-        output.push(rewrittenLine);
+        output[i] = rewrittenLine;
       } else {
-        output.push(line);
+        output[i] = line;
       }
       continue;
     }
+
     if (
-      /^https?:\/\//i.test(trimmed) &&
+      (trimmed.startsWith('https://') || trimmed.startsWith('http://')) &&
+      !trimmed.endsWith('.m3u8') &&
       !isCfHlsPlaylistUri(trimmed) &&
-      (proxyAllSegments || isOriginRestrictedCfHlsHost(trimmed))
+      (proxyAllSegments || isOriginRestrictedCfUrlCached(trimmed, originCache))
     ) {
-      output.push(signSeg(trimmed, true));
+      const qIdx = trimmed.indexOf('?');
+      if (qIdx < 0) {
+        const lastSlash = trimmed.lastIndexOf('/');
+        if (lastSlash > 8) {
+          const baseUrl = trimmed.slice(0, lastSlash + 1);
+          const relPath = trimmed.slice(lastSlash + 1);
+          if (isFastSimpleRelSegment(relPath)) {
+            output[i] = allocDirToken(baseUrl) + relPath;
+            continue;
+          }
+          if (
+            CF_SAFE_REL_PATH_RE.test(relPath) &&
+            !relPath.includes('..') &&
+            !relPath.startsWith('/')
+          ) {
+            output[i] = allocDirToken(baseUrl) + encodeURIComponent(relPath);
+            continue;
+          }
+        }
+      }
+      output[i] = allocFullToken(trimmed);
     } else {
-      output.push(line);
+      output[i] = line;
     }
   }
-  return output.join('\n');
+
+  return {
+    templateText: output.join('\n'),
+    dirBases,
+    fullUrls,
+  };
+}
+
+function buildCfFastChildEntry(
+  rawChild: string,
+  finalChildUrl: string,
+  options: {
+    stripEndList: boolean;
+    needsProxyRewrite: boolean;
+    proxyAllSegments: boolean;
+    relativeBaseDir?: string;
+  }
+): CfChildPlaylistEntry {
+  const { stripEndList, needsProxyRewrite, proxyAllSegments, relativeBaseDir } = options;
+  if (needsProxyRewrite && !stripEndList && rawChild.indexOf('#EXT-X-STREAM-INF') < 0) {
+    let baseDirPrefix = '';
+    try {
+      baseDirPrefix = new URL('.', finalChildUrl).toString();
+    } catch {
+      baseDirPrefix = '';
+    }
+    if (baseDirPrefix) {
+      const lines =
+        rawChild.indexOf('\r') >= 0 ? rawChild.split(/\r?\n/) : rawChild.split('\n');
+      const dirBases: string[] = [];
+      const dirTokenByBase = new Map<string, string>();
+      const fullUrls: string[] = [];
+      const fullTokenByUrl = new Map<string, string>();
+      const originCache = new Map<string, boolean>();
+      const allocDirToken = (baseUrl: string): string => {
+        let tok = dirTokenByBase.get(baseUrl);
+        if (!tok) {
+          tok = `\x01D${dirBases.length}\x01`;
+          dirBases.push(baseUrl);
+          dirTokenByBase.set(baseUrl, tok);
+        }
+        return tok;
+      };
+      const allocFullToken = (absUrl: string): string => {
+        let tok = fullTokenByUrl.get(absUrl);
+        if (!tok) {
+          tok = `\x01U${fullUrls.length}\x01`;
+          fullUrls.push(absUrl);
+          fullTokenByUrl.set(absUrl, tok);
+        }
+        return tok;
+      };
+      const baseDirAllowed =
+        proxyAllSegments || isOriginRestrictedCfUrlCached(baseDirPrefix, originCache);
+      const canEmitRelativeBase = Boolean(
+        baseDirAllowed && relativeBaseDir && baseDirPrefix === relativeBaseDir
+      );
+      const baseDirTok =
+        baseDirAllowed && !canEmitRelativeBase ? allocDirToken(baseDirPrefix) : '';
+      const output: string[] = new Array(lines.length);
+      let outLen = 0;
+      let emittedSegments = 0;
+      let exceededCap = false;
+      let lastEmittedKey = '';
+      let lastEmittedMap = '';
+
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        const len = line.length;
+        if (len === 0) continue;
+        const trimmed =
+          line.charCodeAt(0) <= 32 || line.charCodeAt(len - 1) <= 32 ? line.trim() : line;
+        if (!trimmed) continue;
+
+        if (trimmed.charCodeAt(0) === 35) {
+          // Fast path for the most frequent tag lines (#EXTINF)
+          if (trimmed.startsWith('#EXTINF:')) {
+            output[outLen++] = line;
+            continue;
+          }
+          if (trimmed.startsWith('#EXT-X-KEY:') && !/KEYFORMAT=/i.test(trimmed)) {
+            if (trimmed === lastEmittedKey) continue;
+            lastEmittedKey = trimmed;
+          } else if (trimmed.startsWith('#EXT-X-MAP:')) {
+            if (trimmed === lastEmittedMap) continue;
+            lastEmittedMap = trimmed;
+          }
+          if (trimmed.includes('URI="')) {
+            const isPlaylistTag =
+              trimmed.startsWith('#EXT-X-MEDIA') ||
+              trimmed.startsWith('#EXT-X-I-FRAME-STREAM-INF') ||
+              trimmed.startsWith('#EXT-X-CONTENT-STEERING');
+            if (!isPlaylistTag) {
+              output[outLen++] = line.replace(/URI="([^"]+)"/g, (_m, rawUri: string) => {
+                let abs = rawUri;
+                if (!rawUri.startsWith('https://') && !rawUri.startsWith('http://')) {
+                  try {
+                    abs = new URL(rawUri, finalChildUrl).toString();
+                  } catch {
+                    abs = rawUri;
+                  }
+                }
+                if (
+                  (abs.startsWith('https://') || abs.startsWith('http://')) &&
+                  (proxyAllSegments ||
+                    isOriginRestrictedCfUrlCached(abs, originCache) ||
+                    isXLiveVideoKeyCfUrl(abs))
+                ) {
+                  return `URI="${allocFullToken(abs)}"`;
+                }
+                return `URI="${abs}"`;
+              });
+              continue;
+            }
+          }
+          output[outLen++] = line;
+          continue;
+        }
+
+        emittedSegments += 1;
+        if (emittedSegments > CF_MAX_LIVE_MEDIA_SEGMENTS) {
+          exceededCap = true;
+          break;
+        }
+
+        if (canEmitRelativeBase && isFastSimpleRelSegment(trimmed)) {
+          output[outLen++] = trimmed;
+          continue;
+        }
+
+        if (baseDirTok && isFastSimpleRelSegment(trimmed)) {
+          output[outLen++] = baseDirTok + trimmed;
+          continue;
+        }
+
+        let absSeg = trimmed;
+        if (!trimmed.startsWith('https://') && !trimmed.startsWith('http://')) {
+          try {
+            absSeg = new URL(trimmed, finalChildUrl).toString();
+          } catch {
+            absSeg = trimmed;
+          }
+        }
+        if (
+          canEmitRelativeBase &&
+          absSeg.startsWith(baseDirPrefix) &&
+          absSeg.indexOf('?', baseDirPrefix.length) < 0
+        ) {
+          const relPath = absSeg.slice(baseDirPrefix.length);
+          if (isFastSimpleRelSegment(relPath)) {
+            output[outLen++] = relPath;
+            continue;
+          }
+        }
+        if (
+          (absSeg.startsWith('https://') || absSeg.startsWith('http://')) &&
+          !absSeg.endsWith('.m3u8') &&
+          !isCfHlsPlaylistUri(absSeg) &&
+          (proxyAllSegments || isOriginRestrictedCfUrlCached(absSeg, originCache))
+        ) {
+          const qIdx = absSeg.indexOf('?');
+          if (qIdx < 0) {
+            const lastSlash = absSeg.lastIndexOf('/');
+            if (lastSlash > 8) {
+              const segBase = absSeg.slice(0, lastSlash + 1);
+              const relPath = absSeg.slice(lastSlash + 1);
+              if (isFastSimpleRelSegment(relPath)) {
+                output[outLen++] = allocDirToken(segBase) + relPath;
+                continue;
+              }
+              if (
+                CF_SAFE_REL_PATH_RE.test(relPath) &&
+                !relPath.includes('..') &&
+                !relPath.startsWith('/')
+              ) {
+                output[outLen++] = allocDirToken(segBase) + encodeURIComponent(relPath);
+                continue;
+              }
+            }
+          }
+          output[outLen++] = allocFullToken(absSeg);
+        } else {
+          output[outLen++] = absSeg;
+        }
+      }
+
+      if (!exceededCap && emittedSegments > 0) {
+        output.length = outLen;
+        return {
+          normalizedChild: '',
+          needsProxyRewrite: true,
+          compiledTemplate: {
+            templateText: output.join('\n'),
+            dirBases,
+            fullUrls,
+          },
+          fetchedAtMs: Date.now(),
+        };
+      }
+    }
+  }
+
+  const preTrimmedChild = trimCfLiveMediaPlaylist(rawChild);
+  const normalizedChild = absolutizeCfMasterPlaylist(preTrimmedChild, finalChildUrl, {
+    stripEndList,
+  });
+  return {
+    normalizedChild,
+    needsProxyRewrite,
+    ...(needsProxyRewrite
+      ? { compiledTemplate: compileCfChildPlaylistTemplate(normalizedChild, proxyAllSegments) }
+      : {}),
+    fetchedAtMs: Date.now(),
+  };
+}
+
+function instantiateCfChildPlaylistTemplate(
+  compiled: CfCompiledChildTemplate,
+  sid: string,
+  env: WorkerEnv
+): string {
+  // 1-hour bucket keeps #EXT-X-KEY, #EXT-X-MAP, and DVR segment URLs identical across reloads
+  const segExp = Math.ceil((Date.now() + 6 * 60 * 60_000) / 3_600_000) * 3_600_000;
+  const sealTokens = sid.startsWith('live1_') || sid.startsWith('ext_');
+  const signKey = getCfStreamSignKeySync(env);
+  let text = compiled.templateText;
+
+  for (let i = 0; i < compiled.dirBases.length; i += 1) {
+    const baseUrl = compiled.dirBases[i];
+    const encodedDir = sealCfUrlTokenSync(baseUrl, sid, env);
+    const sig = signCfStreamTokenSync(
+      sid,
+      'hls',
+      `segdir|${encodedDir}`,
+      segExp,
+      env,
+      signKey
+    );
+    const prefix = `/api/s/hls/${sid}/seg?d=${encodeURIComponent(encodedDir)}&exp=${segExp}&sig=${sig}&r=`;
+    text = text.replaceAll(`\x01D${i}\x01`, prefix);
+  }
+
+  for (let i = 0; i < compiled.fullUrls.length; i += 1) {
+    const absUrl = compiled.fullUrls[i];
+    const encodedU = sealTokens
+      ? sealCfUrlTokenSync(absUrl, sid, env)
+      : toBase64Url(SYNC_UTF8_ENCODER.encode(absUrl));
+    const sig = signCfStreamTokenSync(sid, 'hls', `seg|${encodedU}`, segExp, env, signKey);
+    const fullProxy = `/api/s/hls/${sid}/seg?u=${encodeURIComponent(encodedU)}&exp=${segExp}&sig=${sig}`;
+    text = text.replaceAll(`\x01U${i}\x01`, fullProxy);
+  }
+
+  return text;
+}
+
+function rewriteCfOriginRestrictedChildPlaylist(
+  normalizedChild: string,
+  sid: string,
+  env: WorkerEnv,
+  proxyAllSegments = false,
+  alreadyTrimmed = false
+): string {
+  const trimmedChild = alreadyTrimmed
+    ? normalizedChild
+    : trimCfLiveMediaPlaylist(normalizedChild);
+  const compiled = compileCfChildPlaylistTemplate(trimmedChild, proxyAllSegments);
+  return instantiateCfChildPlaylistTemplate(compiled, sid, env);
 }
 
 function isAllowedCfKickHlsChildUrl(rawUrl: string): boolean {
@@ -2679,6 +3058,7 @@ const CF_LIVE1_MASTER_TTL_MS = 25_000;
 interface CfChildPlaylistEntry {
   normalizedChild: string;
   needsProxyRewrite: boolean;
+  compiledTemplate?: CfCompiledChildTemplate;
   fetchedAtMs: number;
 }
 const cfChildPlaylistCache = new Map<string, CfChildPlaylistEntry>();
@@ -3418,7 +3798,13 @@ async function handleCloudflareLiveApi(
           method === 'HEAD'
             ? null
             : isMediaPlaylist
-              ? rewriteCfOriginRestrictedChildPlaylist(normalizedMaster, sid, env, isLive1Session)
+              ? rewriteCfOriginRestrictedChildPlaylist(
+                  normalizedMaster,
+                  sid,
+                  env,
+                  isLive1Session,
+                  true
+                )
               : rewriteCfMasterWithStatelessChildProxy(normalizedMaster, sid, false, env, true);
         return new Response(bodyText, {
           status: 200,
@@ -3478,20 +3864,38 @@ async function handleCloudflareLiveApi(
     });
   }
 
-  const hlsChildMatch = url.pathname.match(
-    /^\/api\/s\/hls\/((?:hls2|ext|live1)_[A-Za-z0-9]+)\/p\/(\d+)\.m3u8$/
+  const hlsChildPathMatch = url.pathname.match(
+    /^\/api\/s\/hls\/((?:hls2|ext|live1)_[A-Za-z0-9]+)\/d\/((?:s1\.)?[A-Za-z0-9_-]+)\/([01])\/(\d+)\/([A-Za-z0-9_-]+)\/p\/(\d+)\.m3u8$/
   );
-  if (hlsChildMatch && (method === 'GET' || method === 'HEAD')) {
+  const hlsChildMatch = hlsChildPathMatch
+    ? null
+    : url.pathname.match(
+        /^\/api\/s\/hls\/((?:hls2|ext|live1)_[A-Za-z0-9]+)\/p\/(\d+)\.m3u8$/
+      );
+  if ((hlsChildPathMatch || hlsChildMatch) && (method === 'GET' || method === 'HEAD')) {
     if (!assertCfInternalPlayerRequest(request, url, true)) {
       return jsonResp({ error: 'Direct link access is disabled' }, 403);
     }
-    const sid = hlsChildMatch[1];
-    const idx = hlsChildMatch[2];
-    const encodedU = (url.searchParams.get('u') || '').trim();
-    const evFlag = url.searchParams.get('ev') === '1' ? '1' : '0';
-    const exp = Number(url.searchParams.get('exp') || '0');
-    const sig = (url.searchParams.get('sig') || '').trim();
-    const resKey = `p/${idx}|${evFlag}|${encodedU}`;
+    const isPathDirPlaylist = Boolean(hlsChildPathMatch);
+    const sid = hlsChildPathMatch ? hlsChildPathMatch[1] : hlsChildMatch![1];
+    const encodedU = hlsChildPathMatch
+      ? hlsChildPathMatch[2]
+      : (url.searchParams.get('u') || '').trim();
+    const evFlag = hlsChildPathMatch
+      ? hlsChildPathMatch[3] === '1'
+        ? '1'
+        : '0'
+      : url.searchParams.get('ev') === '1'
+        ? '1'
+        : '0';
+    const exp = hlsChildPathMatch
+      ? Number(hlsChildPathMatch[4])
+      : Number(url.searchParams.get('exp') || '0');
+    const sig = hlsChildPathMatch
+      ? hlsChildPathMatch[5]
+      : (url.searchParams.get('sig') || '').trim();
+    const idx = hlsChildPathMatch ? hlsChildPathMatch[6] : hlsChildMatch![2];
+    const resKey = hlsChildPathMatch ? `pd|${evFlag}|${encodedU}` : `p/${idx}|${evFlag}|${encodedU}`;
     const expectedSig = signCfStreamTokenSync(sid, 'hls', resKey, exp, env);
     if (!encodedU || !sig || !constantTimeStringEqual(sig, expectedSig)) {
       return jsonResp({ error: 'Invalid playlist signature' }, 403);
@@ -3526,6 +3930,14 @@ async function handleCloudflareLiveApi(
     }
 
     const childUrlObj = new URL(upstreamChildUrl);
+    let expectedPathDir = '';
+    if (isPathDirPlaylist) {
+      try {
+        expectedPathDir = new URL('.', childUrlObj.toString()).toString();
+      } catch {
+        expectedPathDir = '';
+      }
+    }
     const hlsSkip = (url.searchParams.get('_HLS_skip') || '').trim();
     const hlsMsn = (url.searchParams.get('_HLS_msn') || '').trim();
     const hlsPart = (url.searchParams.get('_HLS_part') || '').trim();
@@ -3553,7 +3965,7 @@ async function handleCloudflareLiveApi(
         : { 'User-Agent': 'Mozilla/5.0' };
     try {
       const canCoalesceChild = !hlsMsn && !hlsPart;
-      const cacheKey = `${isLive1Session ? 'live1' : evFlag}|${targetChildUrl}`;
+      const cacheKey = `${expectedPathDir ? 'rel' : 'abs'}|${isLive1Session ? 'live1' : evFlag}|${targetChildUrl}`;
       let cachedEntry = canCoalesceChild ? cfChildPlaylistCache.get(cacheKey) : undefined;
       if (cachedEntry && Date.now() - cachedEntry.fetchedAtMs >= CF_CHILD_PLAYLIST_TTL_MS) {
         cachedEntry = undefined;
@@ -3581,18 +3993,14 @@ async function handleCloudflareLiveApi(
             const rawChild = await cRes.text();
             const stripEndList = isKickChild && isEventUrl && (await isCfKickChannelStillLive('hls2', env));
             const finalChildUrl = cRes.url || targetChildUrl;
-            const preTrimmedChild = trimCfLiveMediaPlaylist(rawChild);
-            const normalizedChild = absolutizeCfMasterPlaylist(
-              preTrimmedChild,
-              finalChildUrl,
-              { stripEndList }
-            );
-            const entry: CfChildPlaylistEntry = {
-              normalizedChild,
-              needsProxyRewrite:
-                isLive1Session || isOriginRestrictedChild || isOriginRestrictedCfHlsHost(finalChildUrl),
-              fetchedAtMs: Date.now(),
-            };
+            const needsProxyRewrite =
+              isLive1Session || isOriginRestrictedChild || isOriginRestrictedCfHlsHost(finalChildUrl);
+            const entry = buildCfFastChildEntry(rawChild, finalChildUrl, {
+              stripEndList,
+              needsProxyRewrite,
+              proxyAllSegments: isLive1Session,
+              relativeBaseDir: expectedPathDir,
+            });
             if (canCoalesceChild) {
               cfChildPlaylistCache.set(cacheKey, entry);
               trimCfSmallCache(cfChildPlaylistCache, 48);
@@ -3622,12 +4030,15 @@ async function handleCloudflareLiveApi(
       let responseBody: string | null = null;
       if (method !== 'HEAD') {
         responseBody = cachedEntry.needsProxyRewrite
-          ? rewriteCfOriginRestrictedChildPlaylist(
-              cachedEntry.normalizedChild,
-              sid,
-              env,
-              isLive1Session
-            )
+          ? cachedEntry.compiledTemplate
+            ? instantiateCfChildPlaylistTemplate(cachedEntry.compiledTemplate, sid, env)
+            : rewriteCfOriginRestrictedChildPlaylist(
+                cachedEntry.normalizedChild,
+                sid,
+                env,
+                isLive1Session,
+                true
+              )
           : cachedEntry.normalizedChild;
       }
       return new Response(responseBody, {
@@ -3640,6 +4051,187 @@ async function handleCloudflareLiveApi(
     } catch {
       return jsonResp({ error: 'Upstream playlist error' }, 502);
     }
+  }
+
+  const serveCfProxiedHlsSegment = async (
+    sid: string,
+    realSegUrl: string
+  ): Promise<Response> => {
+    const isLive1Session = sid.startsWith('live1_');
+    const isXKey = isXLiveVideoKeyCfUrl(realSegUrl) || isCfXAuthHost(realSegUrl);
+    if (
+      !isOriginRestrictedCfHlsHost(realSegUrl) &&
+      !isXKey &&
+      !(isLive1Session && isSafeCfPublicHttpsUrl(realSegUrl))
+    ) {
+      return jsonResp({ error: 'Forbidden upstream segment' }, 403);
+    }
+
+    try {
+      const fetchHeaders: Record<string, string> = isXKey
+        ? buildCfXLiveKeyHeaders(env)
+        : { 'User-Agent': 'Mozilla/5.0' };
+      const rangeHeader = request.headers.get('range');
+      if (rangeHeader) {
+        fetchHeaders.Range = rangeHeader;
+      }
+
+      const isKeyRequest =
+        isXKey || /(?:^|\/)key(?:[./?#]|$)/i.test(realSegUrl);
+
+      if (isKeyRequest && !rangeHeader) {
+        let cachedKey = cfKeyCache.get(realSegUrl);
+        if (cachedKey && Date.now() - cachedKey.fetchedAtMs >= CF_KEY_CACHE_TTL_MS) {
+          cfKeyCache.delete(realSegUrl);
+          cachedKey = undefined;
+        }
+        if (!cachedKey) {
+          let pendingKey = cfKeyInFlight.get(realSegUrl);
+          if (!pendingKey) {
+            pendingKey = (async () => {
+              const kRes = await fetchWithCfTimeout(
+                realSegUrl,
+                { method: 'GET', headers: fetchHeaders },
+                10_000
+              );
+              if (!kRes.ok) {
+                return { ok: false as const, status: kRes.status || 502 };
+              }
+              const bytes = new Uint8Array(await kRes.arrayBuffer());
+              const entry: CfKeyCacheEntry = {
+                bytes,
+                contentType: kRes.headers.get('content-type') || 'application/octet-stream',
+                fetchedAtMs: Date.now(),
+              };
+              if (bytes.byteLength > 0 && bytes.byteLength <= 4096) {
+                cfKeyCache.set(realSegUrl, entry);
+                trimCfSmallCache(cfKeyCache, 64);
+              }
+              return { ok: true as const, entry };
+            })().finally(() => {
+              cfKeyInFlight.delete(realSegUrl);
+            });
+            cfKeyInFlight.set(realSegUrl, pendingKey);
+          }
+          const keyResult = await pendingKey;
+          if (!keyResult.ok) {
+            return new Response(null, {
+              status: keyResult.status,
+              headers: { 'cache-control': 'no-store' },
+            });
+          }
+          cachedKey = keyResult.entry;
+        }
+        return new Response(method === 'HEAD' ? null : cachedKey.bytes.slice().buffer, {
+          status: 200,
+          headers: {
+            'content-type': cachedKey.contentType,
+            'content-length': String(cachedKey.bytes.byteLength),
+            'cache-control': 'public, max-age=3600, immutable',
+          },
+        });
+      }
+
+      const sRes = await fetchWithCfTimeout(
+        realSegUrl,
+        { method: method === 'HEAD' ? 'HEAD' : 'GET', headers: fetchHeaders },
+        14000
+      );
+      if (!sRes.ok && sRes.status !== 206) {
+        return new Response(null, {
+          status: sRes.status || 502,
+          headers: { 'cache-control': 'no-store' },
+        });
+      }
+      const upstreamCc = sRes.headers.get('cache-control') || '';
+      const safeSegmentCc =
+        upstreamCc && !/no-store|no-cache|private/i.test(upstreamCc)
+          ? upstreamCc
+          : 'public, max-age=300';
+      const outHeaders: Record<string, string> = {
+        'content-type': sRes.headers.get('content-type') || 'video/mp2t',
+        'cache-control': isKeyRequest ? 'public, max-age=3600, immutable' : safeSegmentCc,
+      };
+      const contentLength = sRes.headers.get('content-length');
+      const contentRange = sRes.headers.get('content-range');
+      const acceptRanges = sRes.headers.get('accept-ranges');
+      if (contentLength) outHeaders['content-length'] = contentLength;
+      if (contentRange) outHeaders['content-range'] = contentRange;
+      if (acceptRanges) outHeaders['accept-ranges'] = acceptRanges;
+      return new Response(method === 'HEAD' ? null : sRes.body, {
+        status: sRes.status,
+        headers: outHeaders,
+      });
+    } catch {
+      return jsonResp({ error: 'Upstream segment error' }, 502);
+    }
+  };
+
+  const hlsPathSegMatch = url.pathname.match(
+    /^\/api\/s\/hls\/((?:hls2|ext|live1)_[A-Za-z0-9]+)\/d\/((?:s1\.)?[A-Za-z0-9_-]+)\/([01])\/(\d+)\/([A-Za-z0-9_-]+)\/p\/([^/].*)$/
+  );
+  if (hlsPathSegMatch && (method === 'GET' || method === 'HEAD')) {
+    if (!assertCfInternalPlayerRequest(request, url, true)) {
+      return jsonResp({ error: 'Direct link access is disabled' }, 403);
+    }
+    const sid = hlsPathSegMatch[1];
+    const encodedU = hlsPathSegMatch[2];
+    const evFlag = hlsPathSegMatch[3] === '1' ? '1' : '0';
+    const exp = Number(hlsPathSegMatch[4]);
+    const sig = hlsPathSegMatch[5];
+    const rawRelR = hlsPathSegMatch[6];
+    let relR = rawRelR;
+    try {
+      relR = decodeURIComponent(rawRelR).trim();
+    } catch {
+      relR = rawRelR.trim();
+    }
+    const expectedSig = signCfStreamTokenSync(
+      sid,
+      'hls',
+      `pd|${evFlag}|${encodedU}`,
+      exp,
+      env
+    );
+    if (!sig || !constantTimeStringEqual(sig, expectedSig)) {
+      return jsonResp({ error: 'Invalid segment signature' }, 403);
+    }
+    if (!Number.isFinite(exp) || Date.now() > exp) {
+      return new Response(JSON.stringify({ error: 'Segment link expired' }), {
+        status: 403,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-stream-reauth': '1',
+          'access-control-expose-headers': 'X-Stream-Reauth',
+        },
+      });
+    }
+    if (
+      !CF_SAFE_REL_PATH_RE.test(relR) ||
+      relR.includes('..') ||
+      relR.startsWith('/') ||
+      isCfHlsPlaylistUri(relR)
+    ) {
+      return jsonResp({ error: 'Invalid segment path' }, 400);
+    }
+    let realSegUrl = '';
+    try {
+      const upstreamChildUrl = unsealCfUrlTokenSync(encodedU, sid, env);
+      const baseObj = new URL('.', upstreamChildUrl);
+      const resolvedObj = new URL(relR, baseObj);
+      if (
+        resolvedObj.origin !== baseObj.origin ||
+        resolvedObj.protocol !== 'https:' ||
+        !resolvedObj.pathname.startsWith(baseObj.pathname)
+      ) {
+        return jsonResp({ error: 'Forbidden segment path' }, 403);
+      }
+      realSegUrl = resolvedObj.toString();
+    } catch {
+      return jsonResp({ error: 'Invalid segment reference' }, 400);
+    }
+    return serveCfProxiedHlsSegment(sid, realSegUrl);
   }
 
   const hlsSegMatch = url.pathname.match(
@@ -3766,114 +4358,7 @@ async function handleCloudflareLiveApi(
         return jsonResp({ error: 'Invalid segment reference' }, 400);
       }
     }
-    const isLive1Session = sid.startsWith('live1_');
-    const isXKey = isXLiveVideoKeyCfUrl(realSegUrl) || isCfXAuthHost(realSegUrl);
-    if (
-      !isOriginRestrictedCfHlsHost(realSegUrl) &&
-      !isXKey &&
-      !(isLive1Session && isSafeCfPublicHttpsUrl(realSegUrl))
-    ) {
-      return jsonResp({ error: 'Forbidden upstream segment' }, 403);
-    }
-
-    try {
-      const fetchHeaders: Record<string, string> = isXKey
-        ? buildCfXLiveKeyHeaders(env)
-        : { 'User-Agent': 'Mozilla/5.0' };
-      const rangeHeader = request.headers.get('range');
-      if (rangeHeader) {
-        fetchHeaders.Range = rangeHeader;
-      }
-
-      const isKeyRequest =
-        isXKey || /(?:^|\/)key(?:[./?#]|$)/i.test(realSegUrl);
-
-      if (isKeyRequest && !rangeHeader) {
-        let cachedKey = cfKeyCache.get(realSegUrl);
-        if (cachedKey && Date.now() - cachedKey.fetchedAtMs >= CF_KEY_CACHE_TTL_MS) {
-          cfKeyCache.delete(realSegUrl);
-          cachedKey = undefined;
-        }
-        if (!cachedKey) {
-          let pendingKey = cfKeyInFlight.get(realSegUrl);
-          if (!pendingKey) {
-            pendingKey = (async () => {
-              const kRes = await fetchWithCfTimeout(
-                realSegUrl,
-                { method: 'GET', headers: fetchHeaders },
-                10_000
-              );
-              if (!kRes.ok) {
-                return { ok: false as const, status: kRes.status || 502 };
-              }
-              const bytes = new Uint8Array(await kRes.arrayBuffer());
-              const entry: CfKeyCacheEntry = {
-                bytes,
-                contentType: kRes.headers.get('content-type') || 'application/octet-stream',
-                fetchedAtMs: Date.now(),
-              };
-              if (bytes.byteLength > 0 && bytes.byteLength <= 4096) {
-                cfKeyCache.set(realSegUrl, entry);
-                trimCfSmallCache(cfKeyCache, 64);
-              }
-              return { ok: true as const, entry };
-            })().finally(() => {
-              cfKeyInFlight.delete(realSegUrl);
-            });
-            cfKeyInFlight.set(realSegUrl, pendingKey);
-          }
-          const keyResult = await pendingKey;
-          if (!keyResult.ok) {
-            return new Response(null, {
-              status: keyResult.status,
-              headers: { 'cache-control': 'no-store' },
-            });
-          }
-          cachedKey = keyResult.entry;
-        }
-        return new Response(method === 'HEAD' ? null : cachedKey.bytes.slice().buffer, {
-          status: 200,
-          headers: {
-            'content-type': cachedKey.contentType,
-            'content-length': String(cachedKey.bytes.byteLength),
-            'cache-control': 'public, max-age=3600, immutable',
-          },
-        });
-      }
-
-      const sRes = await fetchWithCfTimeout(
-        realSegUrl,
-        { method: method === 'HEAD' ? 'HEAD' : 'GET', headers: fetchHeaders },
-        14000
-      );
-      if (!sRes.ok && sRes.status !== 206) {
-        return new Response(null, {
-          status: sRes.status || 502,
-          headers: { 'cache-control': 'no-store' },
-        });
-      }
-      const upstreamCc = sRes.headers.get('cache-control') || '';
-      const safeSegmentCc =
-        upstreamCc && !/no-store|no-cache|private/i.test(upstreamCc)
-          ? upstreamCc
-          : 'public, max-age=300';
-      const outHeaders: Record<string, string> = {
-        'content-type': sRes.headers.get('content-type') || 'video/mp2t',
-        'cache-control': isKeyRequest ? 'public, max-age=3600, immutable' : safeSegmentCc,
-      };
-      const contentLength = sRes.headers.get('content-length');
-      const contentRange = sRes.headers.get('content-range');
-      const acceptRanges = sRes.headers.get('accept-ranges');
-      if (contentLength) outHeaders['content-length'] = contentLength;
-      if (contentRange) outHeaders['content-range'] = contentRange;
-      if (acceptRanges) outHeaders['accept-ranges'] = acceptRanges;
-      return new Response(method === 'HEAD' ? null : sRes.body, {
-        status: sRes.status,
-        headers: outHeaders,
-      });
-    } catch {
-      return jsonResp({ error: 'Upstream segment error' }, 502);
-    }
+    return serveCfProxiedHlsSegment(sid, realSegUrl);
   }
 
   if (url.pathname === '/api/viewers' && method === 'GET') {

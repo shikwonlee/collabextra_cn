@@ -3051,7 +3051,8 @@ export function DashShakaPlayer({
         clearPausedStopTimer();
         if (hls && hlsLoadStopped) {
           hlsLoadStopped = false;
-          hls.startLoad();
+          const cur = videoEl.currentTime;
+          hls.startLoad(Number.isFinite(cur) && cur > 0 ? cur : -1);
         }
       };
 

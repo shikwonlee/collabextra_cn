@@ -2555,14 +2555,20 @@ export function DashShakaPlayer({
       const seenHeights = new Set<number>();
       const parsed: QualityOption[] = [];
       for (const lvl of hls.levels) {
-        if (typeof lvl.height === 'number' && lvl.height > 0 && !seenHeights.has(lvl.height)) {
-          seenHeights.add(lvl.height);
-          parsed.push({ height: lvl.height, label: `${lvl.height}p` });
+        const h =
+          typeof lvl.height === 'number' && lvl.height > 0
+            ? lvl.height
+            : hls.levels.length === 1 && (videoRef.current?.videoHeight ?? 0) > 0
+              ? videoRef.current!.videoHeight
+              : 0;
+        if (h > 0 && !seenHeights.has(h)) {
+          seenHeights.add(h);
+          parsed.push({ height: h, label: `${h}p` });
         }
       }
       parsed.sort((a, b) => b.height - a.height);
       setQualities(parsed);
-      if (parsed.length > 0 && applyInitialDefault) {
+      if (parsed.length > 0 && applyInitialDefault && preferredHeightRef.current !== -1) {
         const targetHeight = preferredHeightRef.current;
         let bestIdx = hls.levels.findIndex((l) => l.height === targetHeight);
         if (bestIdx < 0) bestIdx = hls.levels.findIndex((l) => l.height === 1080);
@@ -2581,7 +2587,7 @@ export function DashShakaPlayer({
         }
         if (bestIdx >= 0) {
           hls.currentLevel = bestIdx;
-          setSelectedQuality(hls.levels[bestIdx].height ?? parsed[0].height);
+          setSelectedQuality(hls.levels[bestIdx].height || parsed[0].height);
         }
       }
       return;
@@ -2603,7 +2609,7 @@ export function DashShakaPlayer({
     parsed.sort((a, b) => b.height - a.height);
     setQualities(parsed);
 
-    if (parsed.length > 0) {
+    if (parsed.length > 0 && preferredHeightRef.current !== -1) {
       player.configure({ abr: { enabled: false } });
 
       const activeTrack = tracks.find((t) => t.active);
@@ -2741,11 +2747,19 @@ export function DashShakaPlayer({
 
           hls.on(Hls.Events.LEVEL_SWITCHED, () => {
             if (cancelled) return;
+            syncTracksFromPlayer(false);
+            syncResolutionText();
+          });
+
+          hls.on(Hls.Events.LEVEL_LOADED, () => {
+            if (cancelled) return;
+            syncTracksFromPlayer(false);
             syncResolutionText();
           });
 
           hls.on(Hls.Events.FRAG_BUFFERED, () => {
             if (cancelled) return;
+            syncTracksFromPlayer(false);
             syncResolutionText();
             if (!videoEl.paused && videoEl.readyState >= 2) {
               setIsBuffering(false);
@@ -2854,6 +2868,7 @@ export function DashShakaPlayer({
 
       const handleLoadedMetadata = () => {
         if (!cancelled) {
+          syncTracksFromPlayer(false);
           syncResolutionText();
         }
       };
@@ -3823,6 +3838,13 @@ export function DashShakaPlayer({
       if (!Number.isFinite(targetHeight)) return;
       const hls = hlsRef.current;
       if (hls) {
+        if (targetHeight === -1) {
+          preferredHeightRef.current = -1;
+          setSelectedQuality(-1);
+          hls.currentLevel = -1;
+          revealControls();
+          return;
+        }
         let bestIdx = -1;
         let bestBitrate = -1;
         hls.levels.forEach((lvl, idx) => {
@@ -3842,6 +3864,13 @@ export function DashShakaPlayer({
 
       const player = playerRef.current;
       if (!player) return;
+      if (targetHeight === -1) {
+        preferredHeightRef.current = -1;
+        setSelectedQuality(-1);
+        player.configure({ abr: { enabled: true } });
+        revealControls();
+        return;
+      }
       const tracks = player
         .getVariantTracks()
         .filter((t) => t.height === targetHeight)
@@ -4301,24 +4330,27 @@ export function DashShakaPlayer({
           {/* Right: Quality Selector, Picture-in-Picture, Fullscreen */}
           <div className="flex items-center gap-0.5 @md:gap-1 @lg:gap-2">
 
-            {qualities.length > 0 && (
-              <select
-                value={
-                  qualities.some((q) => q.height === selectedQuality)
-                    ? String(selectedQuality)
-                    : String(qualities[0].height)
-                }
-                onChange={handleQualityChange}
-                aria-label="Video quality"
-                className="h-7 @md:h-7.5 @lg:h-8 px-1.5 @lg:px-2 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-white text-[10px] @lg:text-xs font-semibold outline-none cursor-pointer"
-              >
-                {qualities.map((q) => (
-                  <option key={q.height} value={String(q.height)} className="bg-[#161614] text-white">
-                    {q.label}
-                  </option>
-                ))}
-              </select>
-            )}
+            <select
+              value={
+                selectedQuality === -1 || qualities.some((q) => q.height === selectedQuality)
+                  ? String(selectedQuality)
+                  : qualities.length > 0
+                    ? String(qualities[0].height)
+                    : '-1'
+              }
+              onChange={handleQualityChange}
+              aria-label="Video quality"
+              className="h-7 @md:h-7.5 @lg:h-8 px-1.5 @lg:px-2 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-white text-[10px] @lg:text-xs font-semibold outline-none cursor-pointer"
+            >
+              <option value="-1" className="bg-[#161614] text-white">
+                Auto
+              </option>
+              {qualities.map((q) => (
+                <option key={q.height} value={String(q.height)} className="bg-[#161614] text-white">
+                  {q.label}
+                </option>
+              ))}
+            </select>
 
             {isPiPSupported && (
               <button

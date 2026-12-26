@@ -52,6 +52,7 @@ import {
   isDynamicHlsFeedUrl,
   isHlsStreamUrl,
   isProtectedVirtualUrl,
+  isServerManagedHlsFeedUrl,
   isXStreamUrl,
   markEdgeProxyFailed,
   markEdgeProxyHealthy,
@@ -2147,9 +2148,11 @@ export async function loadShakaStreamWithFallbacks(options: {
 
   if (isHlsSource) {
     const isDynamicHls = isDynamicHlsFeedUrl(src);
-    const hasBackend = isDynamicHls || isXSource || (await detectNodeBackendHost());
+    const isServerManagedHls = isServerManagedHlsFeedUrl(src);
+    const hasBackend =
+      isDynamicHls || isServerManagedHls || isXSource || (await detectNodeBackendHost());
     const maxAttempts =
-      isDynamicHls || isXSource
+      isDynamicHls || isServerManagedHls || isXSource
         ? 1
         : hasBackend
           ? Math.max(1, getConfiguredEdgeProxyOrigins(null).length + 1)
@@ -2663,7 +2666,12 @@ export function DashShakaPlayer({
           let customErrorMsg: string | undefined;
           let backendStatus: number | null = null;
 
-          if (isXSource || isDynamicHlsFeedUrl(src) || (await detectNodeBackendHost())) {
+          if (
+            isXSource ||
+            isDynamicHlsFeedUrl(src) ||
+            isServerManagedHlsFeedUrl(src) ||
+            (await detectNodeBackendHost())
+          ) {
             const session = await requestServerStreamSession({
               url: src,
               kind: 'hls',

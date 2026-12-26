@@ -1565,6 +1565,7 @@ async function captureLiveStreamFrameViaFfmpeg(
 
   const rawUrl = video.videoUrl.trim();
   const dashMatch = rawUrl.match(/^\/api\/edge-fetch\/(1|2|3)\/manifest\.mpd(?:\?.*)?$/);
+  const isLive1 = /^\/api\/edge-fetch\/live1\/master\.m3u8(?:\?.*)?$/.test(rawUrl);
 
   let inputUrl: string;
   let loopbackHeaders: string | undefined;
@@ -1572,6 +1573,18 @@ async function captureLiveStreamFrameViaFfmpeg(
   if (dashMatch) {
     inputUrl = `http://127.0.0.1:${PORT}/api/edge-fetch/${dashMatch[1]}/manifest.mpd`;
     loopbackHeaders = `Origin: http://127.0.0.1:${PORT}\r\nReferer: http://127.0.0.1:${PORT}/\r\n`;
+  } else if (isLive1) {
+    const resolved = await resolveServerLive1UpstreamMasterUrl();
+    if (!resolved.ok || !resolved.masterUrl) {
+      return null;
+    }
+    inputUrl = resolved.masterUrl;
+    if (isServerXAuthHost(inputUrl)) {
+      const xHdrs = buildXLiveKeyHeaders();
+      loopbackHeaders = Object.entries(xHdrs)
+        .map(([k, v]) => `${k}: ${v}\r\n`)
+        .join('');
+    }
   } else {
     try {
       const parsed = new URL(rawUrl);
@@ -3149,6 +3162,7 @@ interface ServerStreamSession {
   originalUrl: string;
   camId?: '1' | '2' | '3';
   hlsSourceKey?: string;
+  isManagedLive1?: boolean;
   isLive: boolean;
   exp: number;
   manifestReadCount: number;
@@ -3209,7 +3223,7 @@ function isAllowedUpstreamStreamUrl(rawUrl: string): boolean {
   if (/^\/api\/edge-fetch\/(1|2|3)\/manifest\.mpd(?:\?.*)?$/.test(trimmed)) {
     return true;
   }
-  if (/^\/api\/edge-fetch\/hls2\/master\.m3u8(?:\?.*)?$/.test(trimmed)) {
+  if (/^\/api\/edge-fetch\/(?:hls2|live1)\/master\.m3u8(?:\?.*)?$/.test(trimmed)) {
     return true;
   }
   try {
@@ -3390,20 +3404,161 @@ function isOriginRestrictedHlsHost(rawUrl: string): boolean {
   }
 }
 
-function isXLiveVideoKeyUrl(rawUrl: string): boolean {
+function cleanServerConfiguredUrl(raw: string): string {
+  let s = raw.trim().replace(/^['"`]+|['"`]+$/g, '').trim();
+  const mdLinkMatch = s.match(/^\[[^\]]*\]\((https?:\/\/[^\s)]+)\)$/i);
+  if (mdLinkMatch?.[1]) {
+    s = mdLinkMatch[1].trim();
+  } else {
+    const bracketedUrl = s.match(/^\[(https?:\/\/[^\]]+)\]$/i);
+    if (bracketedUrl?.[1]) {
+      s = bracketedUrl[1].trim();
+    } else if (s.startsWith('[') && /https?:\/\//i.test(s)) {
+      const firstHttps = s.match(/https?:\/\/[^\s\])'"]+/i);
+      if (firstHttps?.[0]) {
+        s = firstHttps[0].trim();
+      }
+    }
+  }
+  return s;
+}
+
+function getServerConfiguredLiveM3u8Source(): string {
+  const candidates = [
+    process.env.LIVE_STREAM_M3U8_URL,
+    process.env.STREAM_M3U8_URL,
+    process.env.M3U8_URL,
+    process.env.LIVE_M3U8_URL,
+    process.env.STREAM_HLS_URL,
+    process.env.STREAM_HLS_1_URL,
+    process.env.PBB_EXTRA_M3U8_URL,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'string' && val.trim()) {
+      const cleaned = cleanServerConfiguredUrl(val);
+      if (cleaned) return cleaned;
+    }
+  }
+  return '';
+}
+
+function isServerXAuthHost(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:') return false;
     const h = parsed.hostname.toLowerCase();
-    const isXHost =
+    return (
       h === 'x.com' ||
       h === 'www.x.com' ||
       h === 'twitter.com' ||
       h === 'www.twitter.com' ||
       h === 'api.x.com' ||
-      h === 'api.twitter.com';
+      h === 'api.twitter.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function resolveServerLive1UpstreamMasterUrl(): Promise<{
+  ok: boolean;
+  status: number;
+  masterUrl?: string;
+  error?: string;
+}> {
+  const configured = getServerConfiguredLiveM3u8Source();
+  if (!configured) {
+    return {
+      ok: false,
+      status: 404,
+      error: 'Live stream is currently offline or not configured.',
+    };
+  }
+  if (parseXStreamTarget(configured)) {
+    return resolveXLiveStreamSource(configured, false);
+  }
+  try {
+    const parsed = new URL(configured);
+    if (parsed.protocol !== 'https:' || isDisallowedHostname(parsed.hostname)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Configured live stream URL is invalid.',
+      };
+    }
+    return { ok: true, status: 200, masterUrl: configured };
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Configured live stream URL is invalid.',
+    };
+  }
+}
+
+function sealServerUrlToken(rawUrl: string, sid: string): string {
+  const key = crypto
+    .createHash('sha256')
+    .update(`${SERVER_STREAM_SECRET}|url-seal|${sid}`)
+    .digest();
+  const nonce = crypto.randomBytes(8);
+  const plain = Buffer.from(rawUrl, 'utf8');
+  const masked = Buffer.allocUnsafe(plain.length);
+  let offset = 0;
+  let counter = 0;
+  while (offset < plain.length) {
+    const block = crypto
+      .createHmac('sha256', key)
+      .update(Buffer.concat([nonce, Buffer.from([counter & 0xff])]))
+      .digest();
+    const chunkLen = Math.min(block.length, plain.length - offset);
+    for (let i = 0; i < chunkLen; i += 1) {
+      masked[offset + i] = plain[offset + i] ^ block[i];
+    }
+    offset += chunkLen;
+    counter += 1;
+  }
+  return `s1.${Buffer.concat([nonce, masked]).toString('base64url')}`;
+}
+
+function unsealServerUrlToken(token: string, sid: string): string {
+  if (!token.startsWith('s1.')) {
+    return Buffer.from(token, 'base64url').toString('utf8');
+  }
+  const raw = Buffer.from(token.slice(3), 'base64url');
+  if (raw.length < 10) {
+    throw new Error('Invalid sealed URL token');
+  }
+  const nonce = raw.subarray(0, 8);
+  const masked = raw.subarray(8);
+  const key = crypto
+    .createHash('sha256')
+    .update(`${SERVER_STREAM_SECRET}|url-seal|${sid}`)
+    .digest();
+  const plain = Buffer.allocUnsafe(masked.length);
+  let offset = 0;
+  let counter = 0;
+  while (offset < masked.length) {
+    const block = crypto
+      .createHmac('sha256', key)
+      .update(Buffer.concat([nonce, Buffer.from([counter & 0xff])]))
+      .digest();
+    const chunkLen = Math.min(block.length, masked.length - offset);
+    for (let i = 0; i < chunkLen; i += 1) {
+      plain[offset + i] = masked[offset + i] ^ block[i];
+    }
+    offset += chunkLen;
+    counter += 1;
+  }
+  return plain.toString('utf8');
+}
+
+function isXLiveVideoKeyUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
     return (
-      isXHost &&
+      isServerXAuthHost(rawUrl) &&
       (parsed.pathname.startsWith('/i/live_video_stream/key') ||
         parsed.pathname.startsWith('/1.1/live_video_stream/key'))
     );
@@ -3431,7 +3586,9 @@ function buildXLiveKeyHeaders(): Record<string, string> {
 }
 
 function mintServerHlsSegmentUrl(session: ServerStreamSession, realUrl: string): string {
-  const encodedU = Buffer.from(realUrl, 'utf8').toString('base64url');
+  const encodedU = session.sid.startsWith('live1_')
+    ? sealServerUrlToken(realUrl, session.sid)
+    : Buffer.from(realUrl, 'utf8').toString('base64url');
   const bucketedExp = Math.ceil((Date.now() + 6 * 3600_000) / 600_000) * 600_000;
   const segExp = Math.max(session.exp, bucketedExp);
   const sig = signServerStreamToken(session.sid, 'hls', `seg|${encodedU}`, segExp);
@@ -3473,7 +3630,10 @@ function rewriteServerHlsManifest(
 ): string {
   const stripEndList = Boolean(options?.stripEndList);
   const shouldProxyMediaSegments =
-    isOriginRestrictedHlsHost(basePlaylistUrl) || isOriginRestrictedHlsHost(session.originalUrl);
+    Boolean(session.isManagedLive1) ||
+    session.sid.startsWith('live1_') ||
+    isOriginRestrictedHlsHost(basePlaylistUrl) ||
+    isOriginRestrictedHlsHost(session.originalUrl);
   const lines = manifestText.split(/\r?\n/);
   const output: string[] = [];
   const usedVariantKeys = new Set<string>();
@@ -3792,16 +3952,28 @@ async function startServer(): Promise<void> {
 
     const edgeMatch = rawUrl.match(/^\/api\/edge-fetch\/(1|2|3)\/manifest\.mpd(?:\?.*)?$/);
     const hlsSourceMatch = rawUrl.match(/^\/api\/edge-fetch\/(hls2)\/master\.m3u8(?:\?.*)?$/);
+    const live1Match = rawUrl.match(/^\/api\/edge-fetch\/(live1)\/master\.m3u8(?:\?.*)?$/);
     const xTarget = parseXStreamTarget(rawUrl);
     const camId = edgeMatch ? (edgeMatch[1] as '1' | '2' | '3') : undefined;
     const hlsSourceKey = hlsSourceMatch ? hlsSourceMatch[1] : undefined;
+    const isManagedLive1 = Boolean(live1Match);
     if (camId && resync) {
       LIVE_SPECS[camId].needsResync = true;
       LIVE_SPECS[camId].verifiedAtMs = 0;
     }
 
     let resolvedOriginalUrl = rawUrl;
-    if (xTarget) {
+    if (isManagedLive1) {
+      const live1Resolved = await resolveServerLive1UpstreamMasterUrl();
+      if (!live1Resolved.ok || !live1Resolved.masterUrl) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(live1Resolved.status || 404).json({
+          error: live1Resolved.error || 'Live stream is currently offline or not configured.',
+        });
+        return;
+      }
+      resolvedOriginalUrl = live1Resolved.masterUrl;
+    } else if (xTarget) {
       const xResolved = await resolveXLiveStreamSource(rawUrl, resync);
       if (!xResolved.ok || !xResolved.masterUrl) {
         res.setHeader('Cache-Control', 'no-store');
@@ -3813,11 +3985,13 @@ async function startServer(): Promise<void> {
       resolvedOriginalUrl = xResolved.masterUrl;
     }
 
-    if (requestedKind === 'hls' && isOriginRestrictedHlsHost(resolvedOriginalUrl)) {
+    if (requestedKind === 'hls' && (isManagedLive1 || isOriginRestrictedHlsHost(resolvedOriginalUrl))) {
       try {
         const probeRes = await fetch(resolvedOriginalUrl, {
           method: 'GET',
-          headers: { 'User-Agent': DEFAULT_EDGE_UA },
+          headers: isServerXAuthHost(resolvedOriginalUrl)
+            ? buildXLiveKeyHeaders()
+            : { 'User-Agent': DEFAULT_EDGE_UA },
           signal: AbortSignal.timeout(8000),
         });
         if (!probeRes.ok) {
@@ -3857,11 +4031,13 @@ async function startServer(): Promise<void> {
 
     const sid = camId
       ? `c${camId}_${crypto.randomBytes(7).toString('hex')}`
-      : hlsSourceKey
-        ? `${hlsSourceKey}_${crypto.randomBytes(7).toString('hex')}`
-        : crypto.randomBytes(8).toString('hex');
+      : isManagedLive1
+        ? `live1_${crypto.randomBytes(6).toString('hex')}`
+        : hlsSourceKey
+          ? `${hlsSourceKey}_${crypto.randomBytes(7).toString('hex')}`
+          : crypto.randomBytes(8).toString('hex');
     const now = Date.now();
-    const exp = now + STREAM_SESSION_TTL_MS;
+    const exp = now + (isManagedLive1 ? 6 * 3600_000 : STREAM_SESSION_TTL_MS);
     const rootFile = requestedKind === 'dash' ? 'manifest.mpd' : 'master.m3u8';
     const sig = signServerStreamToken(sid, requestedKind, rootFile, exp);
 
@@ -3871,7 +4047,8 @@ async function startServer(): Promise<void> {
       originalUrl: resolvedOriginalUrl,
       camId,
       hlsSourceKey,
-      isLive: isLive || requestedKind === 'dash',
+      isManagedLive1,
+      isLive: isLive || requestedKind === 'dash' || isManagedLive1,
       exp,
       manifestReadCount: 0,
       lastActivityAt: now,
@@ -4093,6 +4270,22 @@ async function startServer(): Promise<void> {
           childUrls: new Map(),
         };
         serverStreamSessions.set(sid, session);
+      } else if (/^live1_[0-9a-f]{10,20}$/.test(sid)) {
+        const live1Resolved = await resolveServerLive1UpstreamMasterUrl();
+        if (live1Resolved.ok && live1Resolved.masterUrl) {
+          session = {
+            sid,
+            kind: 'hls',
+            originalUrl: live1Resolved.masterUrl,
+            isManagedLive1: true,
+            isLive: true,
+            exp: now + 6 * 3600_000,
+            manifestReadCount: 0,
+            lastActivityAt: now,
+            childUrls: new Map(),
+          };
+          serverStreamSessions.set(sid, session);
+        }
       }
     }
 
@@ -4111,7 +4304,7 @@ async function startServer(): Promise<void> {
 
     session.manifestReadCount += 1;
     session.lastActivityAt = now;
-    session.exp = now + STREAM_SESSION_TTL_MS;
+    session.exp = now + (session.isManagedLive1 ? 6 * 3600_000 : STREAM_SESSION_TTL_MS);
 
     try {
       if (session.hlsSourceKey) {
@@ -4134,8 +4327,15 @@ async function startServer(): Promise<void> {
       }
 
       let upstreamMasterUrl = session.originalUrl;
+      if (session.isManagedLive1) {
+        const refreshedLive1 = await resolveServerLive1UpstreamMasterUrl();
+        if (refreshedLive1.ok && refreshedLive1.masterUrl) {
+          upstreamMasterUrl = refreshedLive1.masterUrl;
+          session.originalUrl = upstreamMasterUrl;
+        }
+      }
       try {
-        const masterUrlObj = new URL(session.originalUrl);
+        const masterUrlObj = new URL(upstreamMasterUrl);
         const hlsSkip = typeof req.query._HLS_skip === 'string' ? req.query._HLS_skip.trim() : '';
         const hlsMsn = typeof req.query._HLS_msn === 'string' ? req.query._HLS_msn.trim() : '';
         const hlsPart = typeof req.query._HLS_part === 'string' ? req.query._HLS_part.trim() : '';
@@ -4161,7 +4361,9 @@ async function startServer(): Promise<void> {
 
       const upstreamRes = await fetch(upstreamMasterUrl, {
         method: 'GET',
-        headers: { 'User-Agent': DEFAULT_EDGE_UA },
+        headers: isServerXAuthHost(upstreamMasterUrl)
+          ? buildXLiveKeyHeaders()
+          : { 'User-Agent': DEFAULT_EDGE_UA },
         signal: AbortSignal.timeout(10000),
       });
       if (!upstreamRes.ok) {
@@ -4274,7 +4476,9 @@ async function startServer(): Promise<void> {
             Origin: kickOrigin,
             Referer: `${kickOrigin}/`,
           }
-        : { 'User-Agent': DEFAULT_EDGE_UA };
+        : isServerXAuthHost(targetUrl)
+          ? buildXLiveKeyHeaders()
+          : { 'User-Agent': DEFAULT_EDGE_UA };
 
       let upstreamRes = await fetch(targetUrl, {
         method: 'GET',
@@ -4367,14 +4571,18 @@ async function startServer(): Promise<void> {
 
     let realUrl = '';
     try {
-      realUrl = Buffer.from(encodedU, 'base64url').toString('utf8');
+      realUrl = unsealServerUrlToken(encodedU, sid);
     } catch {
       res.status(400).json({ error: 'Invalid segment reference' });
       return;
     }
 
-    const isXKey = isXLiveVideoKeyUrl(realUrl);
-    if (!isAllowedUpstreamStreamUrl(realUrl) || (!isOriginRestrictedHlsHost(realUrl) && !isXKey)) {
+    const isLive1Session = sid.startsWith('live1_');
+    const isXKey = isXLiveVideoKeyUrl(realUrl) || isServerXAuthHost(realUrl);
+    if (
+      !isAllowedUpstreamStreamUrl(realUrl) ||
+      (!isOriginRestrictedHlsHost(realUrl) && !isXKey && !isLive1Session)
+    ) {
       res.status(403).json({ error: 'Forbidden upstream segment' });
       return;
     }

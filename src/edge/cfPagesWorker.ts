@@ -43,6 +43,13 @@ interface WorkerEnv {
   VITE_FIREBASE_PROJECT_ID?: string;
   VITE_FIREBASE_API_KEY?: string;
   STREAM_HLS_2_CHANNEL?: string;
+  LIVE_STREAM_M3U8_URL?: string;
+  STREAM_M3U8_URL?: string;
+  M3U8_URL?: string;
+  LIVE_M3U8_URL?: string;
+  STREAM_HLS_URL?: string;
+  STREAM_HLS_1_URL?: string;
+  PBB_EXTRA_M3U8_URL?: string;
   X_AUTH_TOKEN?: string;
   X_CT0?: string;
 }
@@ -1170,6 +1177,64 @@ async function signCfStreamToken(
   return toBase64Url(sigBytes).slice(0, 22);
 }
 
+async function sealCfUrlToken(rawUrl: string, sid: string, env: WorkerEnv): Promise<string> {
+  const secretSeed =
+    (env.SHARE_LINK_SECRET || '').trim() || `${CF_STREAM_KEY_FALLBACK}:${DEFAULT_SHARE_KEY_SEED}`;
+  const keyBytes = await sha256Bytes(`cx-url-seal:v1|${secretSeed}|${sid}`);
+  const nonce = crypto.getRandomValues(new Uint8Array(8));
+  const plain = new TextEncoder().encode(rawUrl);
+  const masked = new Uint8Array(plain.length);
+  let offset = 0;
+  let counter = 0;
+  while (offset < plain.length) {
+    const msg = new Uint8Array(nonce.length + 1);
+    msg.set(nonce, 0);
+    msg[nonce.length] = counter & 0xff;
+    const block = await hmacSha256(keyBytes, msg);
+    const chunkLen = Math.min(block.length, plain.length - offset);
+    for (let i = 0; i < chunkLen; i += 1) {
+      masked[offset + i] = plain[offset + i] ^ block[i];
+    }
+    offset += chunkLen;
+    counter += 1;
+  }
+  const combined = new Uint8Array(nonce.length + masked.length);
+  combined.set(nonce, 0);
+  combined.set(masked, nonce.length);
+  return `s1.${toBase64Url(combined)}`;
+}
+
+async function unsealCfUrlToken(token: string, sid: string, env: WorkerEnv): Promise<string> {
+  if (!token.startsWith('s1.')) {
+    return new TextDecoder().decode(fromBase64Url(token));
+  }
+  const combined = fromBase64Url(token.slice(3));
+  if (combined.length < 9) {
+    throw new Error('Invalid sealed token');
+  }
+  const nonce = combined.subarray(0, 8);
+  const masked = combined.subarray(8);
+  const secretSeed =
+    (env.SHARE_LINK_SECRET || '').trim() || `${CF_STREAM_KEY_FALLBACK}:${DEFAULT_SHARE_KEY_SEED}`;
+  const keyBytes = await sha256Bytes(`cx-url-seal:v1|${secretSeed}|${sid}`);
+  const plain = new Uint8Array(masked.length);
+  let offset = 0;
+  let counter = 0;
+  while (offset < masked.length) {
+    const msg = new Uint8Array(nonce.length + 1);
+    msg.set(nonce, 0);
+    msg[nonce.length] = counter & 0xff;
+    const block = await hmacSha256(keyBytes, msg);
+    const chunkLen = Math.min(block.length, masked.length - offset);
+    for (let i = 0; i < chunkLen; i += 1) {
+      plain[offset + i] = masked[offset + i] ^ block[i];
+    }
+    offset += chunkLen;
+    counter += 1;
+  }
+  return new TextDecoder().decode(plain);
+}
+
 function assertCfInternalPlayerRequest(request: Request, siteUrl: URL, allowNativeMediaPlayer = false): boolean {
   const secMode = (request.headers.get('sec-fetch-mode') || '').toLowerCase();
   const secDest = (request.headers.get('sec-fetch-dest') || '').toLowerCase();
@@ -1850,6 +1915,71 @@ async function resolveCfDynamicHls(
   return entry.refreshPromise;
 }
 
+function isSafeCfPublicHttpsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const h = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !h ||
+      h === 'localhost' ||
+      h === '0.0.0.0' ||
+      h === '::1' ||
+      h.endsWith('.local') ||
+      h.endsWith('.internal') ||
+      h.startsWith('127.') ||
+      h.startsWith('10.') ||
+      h.startsWith('192.168.') ||
+      h.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h) ||
+      /^fc|^fd|^fe80/i.test(h)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function cleanCfConfiguredUrl(raw: string): string {
+  let s = raw.trim().replace(/^['"`]+|['"`]+$/g, '').trim();
+  const mdLinkMatch = s.match(/^\[[^\]]*\]\((https?:\/\/[^\s)]+)\)$/i);
+  if (mdLinkMatch?.[1]) {
+    s = mdLinkMatch[1].trim();
+  } else {
+    const bracketedUrl = s.match(/^\[(https?:\/\/[^\]]+)\]$/i);
+    if (bracketedUrl?.[1]) {
+      s = bracketedUrl[1].trim();
+    } else if (s.startsWith('[') && /https?:\/\//i.test(s)) {
+      const firstHttps = s.match(/https?:\/\/[^\s\])'"]+/i);
+      if (firstHttps?.[0]) {
+        s = firstHttps[0].trim();
+      }
+    }
+  }
+  return s;
+}
+
+function getCfConfiguredLiveM3u8Source(env: WorkerEnv): string {
+  const candidates = [
+    env.LIVE_STREAM_M3U8_URL,
+    env.STREAM_M3U8_URL,
+    env.M3U8_URL,
+    env.LIVE_M3U8_URL,
+    env.STREAM_HLS_URL,
+    env.STREAM_HLS_1_URL,
+    env.PBB_EXTRA_M3U8_URL,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'string' && val.trim()) {
+      const cleaned = cleanCfConfiguredUrl(val);
+      if (cleaned) return cleaned;
+    }
+  }
+  return '';
+}
+
 function isOriginRestrictedCfHlsHost(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
@@ -1861,20 +1991,30 @@ function isOriginRestrictedCfHlsHost(rawUrl: string): boolean {
   }
 }
 
-function isXLiveVideoKeyCfUrl(rawUrl: string): boolean {
+function isCfXAuthHost(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:') return false;
     const h = parsed.hostname.toLowerCase();
-    const isXHost =
+    return (
       h === 'x.com' ||
       h === 'www.x.com' ||
       h === 'twitter.com' ||
       h === 'www.twitter.com' ||
       h === 'api.x.com' ||
-      h === 'api.twitter.com';
+      h === 'api.twitter.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isXLiveVideoKeyCfUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
     return (
-      isXHost &&
+      isCfXAuthHost(rawUrl) &&
       (parsed.pathname.startsWith('/i/live_video_stream/key') ||
         parsed.pathname.startsWith('/1.1/live_video_stream/key'))
     );
@@ -1915,6 +2055,7 @@ async function rewriteCfMasterWithStatelessChildProxy(
 ): Promise<string> {
   const childExp = Date.now() + (longTtl ? 6 : 2) * 60 * 60_000;
   const evFlag = isEventPlayback ? '1' : '0';
+  const sealTokens = sid.startsWith('live1_') || sid.startsWith('ext_');
   const lines = normalizedMaster.split(/\r?\n/);
   const output: string[] = [];
   let variantIdx = 0;
@@ -1936,7 +2077,9 @@ async function rewriteCfMasterWithStatelessChildProxy(
         for (const m of uriMatches) {
           const rawUri = m[1];
           if (/^https?:\/\//i.test(rawUri) && isCfHlsPlaylistUri(rawUri)) {
-            const encodedU = toBase64Url(new TextEncoder().encode(rawUri));
+            const encodedU = sealTokens
+              ? await sealCfUrlToken(rawUri, sid, env)
+              : toBase64Url(new TextEncoder().encode(rawUri));
             const idx = variantIdx++;
             const resKey = `p/${idx}|${evFlag}|${encodedU}`;
             const sig = await signCfStreamToken(sid, 'hls', resKey, childExp, env);
@@ -1951,7 +2094,9 @@ async function rewriteCfMasterWithStatelessChildProxy(
       continue;
     }
     if (/^https?:\/\//i.test(trimmed)) {
-      const encodedU = toBase64Url(new TextEncoder().encode(trimmed));
+      const encodedU = sealTokens
+        ? await sealCfUrlToken(trimmed, sid, env)
+        : toBase64Url(new TextEncoder().encode(trimmed));
       const idx = variantIdx++;
       const resKey = `p/${idx}|${evFlag}|${encodedU}`;
       const sig = await signCfStreamToken(sid, 'hls', resKey, childExp, env);
@@ -1968,11 +2113,15 @@ async function rewriteCfMasterWithStatelessChildProxy(
 async function rewriteCfOriginRestrictedChildPlaylist(
   normalizedChild: string,
   sid: string,
-  env: WorkerEnv
+  env: WorkerEnv,
+  proxyAllSegments = false
 ): Promise<string> {
   const segExp = Math.ceil((Date.now() + 6 * 60 * 60_000) / 600_000) * 600_000;
+  const sealTokens = sid.startsWith('live1_') || sid.startsWith('ext_');
   const signSeg = async (absSegUrl: string) => {
-    const encodedU = toBase64Url(new TextEncoder().encode(absSegUrl));
+    const encodedU = sealTokens
+      ? await sealCfUrlToken(absSegUrl, sid, env)
+      : toBase64Url(new TextEncoder().encode(absSegUrl));
     const sig = await signCfStreamToken(sid, 'hls', `seg|${encodedU}`, segExp, env);
     return `/api/s/hls/${sid}/seg?u=${encodeURIComponent(encodedU)}&exp=${segExp}&sig=${sig}`;
   };
@@ -1997,7 +2146,7 @@ async function rewriteCfOriginRestrictedChildPlaylist(
           const rawUri = m[1];
           if (
             /^https?:\/\//i.test(rawUri) &&
-            (isOriginRestrictedCfHlsHost(rawUri) || isXLiveVideoKeyCfUrl(rawUri))
+            (proxyAllSegments || isOriginRestrictedCfHlsHost(rawUri) || isXLiveVideoKeyCfUrl(rawUri))
           ) {
             const proxied = await signSeg(rawUri);
             rewrittenLine = rewrittenLine.replace(`URI="${rawUri}"`, `URI="${proxied}"`);
@@ -2009,7 +2158,11 @@ async function rewriteCfOriginRestrictedChildPlaylist(
       }
       continue;
     }
-    if (/^https?:\/\//i.test(trimmed) && !isCfHlsPlaylistUri(trimmed) && isOriginRestrictedCfHlsHost(trimmed)) {
+    if (
+      /^https?:\/\//i.test(trimmed) &&
+      !isCfHlsPlaylistUri(trimmed) &&
+      (proxyAllSegments || isOriginRestrictedCfHlsHost(trimmed))
+    ) {
       output.push(await signSeg(trimmed));
     } else {
       output.push(line);
@@ -2321,6 +2474,30 @@ async function resolveCfXLiveStreamSource(
   }
 }
 
+async function resolveCfLive1UpstreamMasterUrl(
+  env: WorkerEnv
+): Promise<{ ok: boolean; status: number; masterUrl?: string; error?: string }> {
+  const configured = getCfConfiguredLiveM3u8Source(env);
+  if (!configured) {
+    return {
+      ok: false,
+      status: 404,
+      error: 'Live stream is currently offline or not configured.',
+    };
+  }
+  if (parseCfXStreamTarget(configured)) {
+    return resolveCfXLiveStreamSource(configured, env);
+  }
+  if (!isSafeCfPublicHttpsUrl(configured)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Configured live stream URL is invalid.',
+    };
+  }
+  return { ok: true, status: 200, masterUrl: configured };
+}
+
 async function handleCloudflareLiveApi(
   request: Request,
   url: URL,
@@ -2328,6 +2505,10 @@ async function handleCloudflareLiveApi(
 ): Promise<Response | null> {
   const validStreamIds = getValidWorkerStreamIds();
   const method = request.method.toUpperCase();
+
+  if (url.pathname === '/api/health' && method === 'GET') {
+    return jsonResp({ ok: true, edge: true });
+  }
 
   if (url.pathname === '/api/stream-session' && method === 'POST') {
     if (!assertCfInternalPlayerRequest(request, url)) {
@@ -2339,6 +2520,77 @@ async function handleCloudflareLiveApi(
     };
     const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
     const hlsMatch = rawUrl.match(/^\/api\/edge-fetch\/(hls2)\/master\.m3u8(?:\?.*)?$/);
+    const live1Match = rawUrl.match(/^\/api\/edge-fetch\/(live1)\/master\.m3u8(?:\?.*)?$/);
+
+    if (live1Match) {
+      const live1Resolved = await resolveCfLive1UpstreamMasterUrl(env);
+      if (!live1Resolved.ok || !live1Resolved.masterUrl) {
+        return jsonResp(
+          { error: live1Resolved.error || 'Live stream is currently offline' },
+          live1Resolved.status || 404
+        );
+      }
+
+      const masterUrl = live1Resolved.masterUrl;
+      try {
+        const probeRes = await fetchWithCfTimeout(
+          masterUrl,
+          {
+            method: 'GET',
+            headers: isCfXAuthHost(masterUrl)
+              ? buildCfXLiveKeyHeaders(env)
+              : { 'User-Agent': 'Mozilla/5.0' },
+          },
+          7000
+        );
+        if (!probeRes.ok) {
+          return jsonResp(
+            {
+              error:
+                probeRes.status === 401 || probeRes.status === 403
+                  ? 'Stream access was denied by upstream host.'
+                  : 'Live stream is currently offline or expired.',
+            },
+            probeRes.status === 401 || probeRes.status === 403 ? 403 : 404
+          );
+        }
+        const probeText = await probeRes.text();
+        const keyMatch = probeText.match(/#EXT-X-KEY:[^\n]*URI="([^"]+)"/i);
+        if (keyMatch?.[1]) {
+          const resolvedKeyUrl = new URL(keyMatch[1], probeRes.url || masterUrl).toString();
+          if (isXLiveVideoKeyCfUrl(resolvedKeyUrl)) {
+            const keyRes = await fetchWithCfTimeout(
+              resolvedKeyUrl,
+              { method: 'GET', headers: buildCfXLiveKeyHeaders(env) },
+              7000
+            );
+            if (keyRes.status === 401 || keyRes.status === 403) {
+              return jsonResp(
+                {
+                  error:
+                    'This private stream is AES-128 encrypted and X denied key access (403). Configure X_AUTH_TOKEN and X_CT0 from an authorized follower account on the server to decrypt it.',
+                },
+                403
+              );
+            }
+          }
+        }
+      } catch {
+        // Allow master playlist fetch to proceed
+      }
+
+      const randHex = toBase64Url(crypto.getRandomValues(new Uint8Array(6)))
+        .replace(/[-_]/g, 'a')
+        .slice(0, 12);
+      const sid = `live1_${randHex}`;
+      const exp = Date.now() + 6 * 60 * 60_000;
+      const sig = await signCfStreamToken(sid, 'hls', 'master.m3u8', exp, env);
+      return jsonResp({
+        sid,
+        expiresAt: exp,
+        manifestUrl: `/api/s/hls/${sid}/master.m3u8?exp=${exp}&sig=${sig}`,
+      });
+    }
 
     if (!hlsMatch) {
       let extMasterUrl = rawUrl;
@@ -2401,7 +2653,7 @@ async function handleCloudflareLiveApi(
       const randHex = toBase64Url(crypto.getRandomValues(new Uint8Array(6))).replace(/[-_]/g, 'a').slice(0, 12);
       const sid = `ext_${randHex}`;
       const exp = Date.now() + 6 * 60 * 60_000;
-      const encodedU = toBase64Url(new TextEncoder().encode(extMasterUrl));
+      const encodedU = await sealCfUrlToken(extMasterUrl, sid, env);
       const sig = await signCfStreamToken(sid, 'hls', `master.m3u8|${encodedU}`, exp, env);
       return jsonResp({
         sid,
@@ -2434,7 +2686,9 @@ async function handleCloudflareLiveApi(
     });
   }
 
-  const hlsMasterMatch = url.pathname.match(/^\/api\/s\/hls\/((?:hls2|ext)_[A-Za-z0-9]+)\/master\.m3u8$/);
+  const hlsMasterMatch = url.pathname.match(
+    /^\/api\/s\/hls\/((?:hls2|ext|live1)_[A-Za-z0-9]+)\/master\.m3u8$/
+  );
   if (hlsMasterMatch && (method === 'GET' || method === 'HEAD')) {
     if (!assertCfInternalPlayerRequest(request, url, true)) {
       return jsonResp({ error: 'Direct link access is disabled' }, 403);
@@ -2443,33 +2697,61 @@ async function handleCloudflareLiveApi(
     const exp = Number(url.searchParams.get('exp') || '0');
     const sig = (url.searchParams.get('sig') || '').trim();
     const isExtSession = sid.startsWith('ext_');
+    const isLive1Session = sid.startsWith('live1_');
 
-    if (isExtSession) {
-      const encodedU = (url.searchParams.get('u') || '').trim();
-      const expectedSig = await signCfStreamToken(sid, 'hls', `master.m3u8|${encodedU}`, exp, env);
-      if (!encodedU || !sig || !(await constantTimeSha256Equal(sig, expectedSig))) {
-        return jsonResp({ error: 'Invalid stream signature' }, 403);
-      }
-      if (!Number.isFinite(exp) || Date.now() > exp) {
-        return new Response(JSON.stringify({ error: 'Playlist link expired' }), {
-          status: 403,
-          headers: {
-            'content-type': 'application/json; charset=utf-8',
-            'cache-control': 'no-store',
-            'x-stream-reauth': '1',
-            'access-control-expose-headers': 'X-Stream-Reauth',
-          },
-        });
-      }
+    if (isExtSession || isLive1Session) {
       let upstreamMasterUrl = '';
-      try {
-        upstreamMasterUrl = new TextDecoder().decode(fromBase64Url(encodedU));
-      } catch {
-        return jsonResp({ error: 'Invalid stream reference' }, 400);
+      if (isLive1Session) {
+        const expectedSig = await signCfStreamToken(sid, 'hls', 'master.m3u8', exp, env);
+        if (!sig || !(await constantTimeSha256Equal(sig, expectedSig))) {
+          return jsonResp({ error: 'Invalid stream signature' }, 403);
+        }
+        if (!Number.isFinite(exp) || Date.now() > exp) {
+          return new Response(JSON.stringify({ error: 'Playlist link expired' }), {
+            status: 403,
+            headers: {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+              'x-stream-reauth': '1',
+              'access-control-expose-headers': 'X-Stream-Reauth',
+            },
+          });
+        }
+        const live1Resolved = await resolveCfLive1UpstreamMasterUrl(env);
+        if (!live1Resolved.ok || !live1Resolved.masterUrl) {
+          return jsonResp(
+            { error: live1Resolved.error || 'Live stream is currently offline' },
+            live1Resolved.status || 404
+          );
+        }
+        upstreamMasterUrl = live1Resolved.masterUrl;
+      } else {
+        const encodedU = (url.searchParams.get('u') || '').trim();
+        const expectedSig = await signCfStreamToken(sid, 'hls', `master.m3u8|${encodedU}`, exp, env);
+        if (!encodedU || !sig || !(await constantTimeSha256Equal(sig, expectedSig))) {
+          return jsonResp({ error: 'Invalid stream signature' }, 403);
+        }
+        if (!Number.isFinite(exp) || Date.now() > exp) {
+          return new Response(JSON.stringify({ error: 'Playlist link expired' }), {
+            status: 403,
+            headers: {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+              'x-stream-reauth': '1',
+              'access-control-expose-headers': 'X-Stream-Reauth',
+            },
+          });
+        }
+        try {
+          upstreamMasterUrl = await unsealCfUrlToken(encodedU, sid, env);
+        } catch {
+          return jsonResp({ error: 'Invalid stream reference' }, 400);
+        }
+        if (!isOriginRestrictedCfHlsHost(upstreamMasterUrl)) {
+          return jsonResp({ error: 'Forbidden upstream playlist' }, 403);
+        }
       }
-      if (!isOriginRestrictedCfHlsHost(upstreamMasterUrl)) {
-        return jsonResp({ error: 'Forbidden upstream playlist' }, 403);
-      }
+
       try {
         const masterUrlObj = new URL(upstreamMasterUrl);
         const hlsSkip = (url.searchParams.get('_HLS_skip') || '').trim();
@@ -2494,7 +2776,12 @@ async function handleCloudflareLiveApi(
 
         const mRes = await fetchWithCfTimeout(
           targetMasterUrl,
-          { method: 'GET', headers: { 'User-Agent': 'Mozilla/5.0' } },
+          {
+            method: 'GET',
+            headers: isCfXAuthHost(targetMasterUrl)
+              ? buildCfXLiveKeyHeaders(env)
+              : { 'User-Agent': 'Mozilla/5.0' },
+          },
           8500
         );
         if (!mRes.ok) {
@@ -2512,7 +2799,7 @@ async function handleCloudflareLiveApi(
           method === 'HEAD'
             ? null
             : isMediaPlaylist
-              ? await rewriteCfOriginRestrictedChildPlaylist(normalizedMaster, sid, env)
+              ? await rewriteCfOriginRestrictedChildPlaylist(normalizedMaster, sid, env, isLive1Session)
               : await rewriteCfMasterWithStatelessChildProxy(normalizedMaster, sid, false, env, true);
         return new Response(bodyText, {
           status: 200,
@@ -2573,7 +2860,7 @@ async function handleCloudflareLiveApi(
   }
 
   const hlsChildMatch = url.pathname.match(
-    /^\/api\/s\/hls\/((?:hls2|ext)_[A-Za-z0-9]+)\/p\/(\d+)\.m3u8$/
+    /^\/api\/s\/hls\/((?:hls2|ext|live1)_[A-Za-z0-9]+)\/p\/(\d+)\.m3u8$/
   );
   if (hlsChildMatch && (method === 'GET' || method === 'HEAD')) {
     if (!assertCfInternalPlayerRequest(request, url, true)) {
@@ -2604,13 +2891,18 @@ async function handleCloudflareLiveApi(
 
     let upstreamChildUrl = '';
     try {
-      upstreamChildUrl = new TextDecoder().decode(fromBase64Url(encodedU));
+      upstreamChildUrl = await unsealCfUrlToken(encodedU, sid, env);
     } catch {
       return jsonResp({ error: 'Invalid playlist reference' }, 400);
     }
+    const isLive1Session = sid.startsWith('live1_');
     const isKickChild = isAllowedCfKickHlsChildUrl(upstreamChildUrl);
     const isOriginRestrictedChild = isOriginRestrictedCfHlsHost(upstreamChildUrl);
-    if (!isKickChild && !isOriginRestrictedChild) {
+    if (
+      !isKickChild &&
+      !isOriginRestrictedChild &&
+      !(isLive1Session && isSafeCfPublicHttpsUrl(upstreamChildUrl))
+    ) {
       return jsonResp({ error: 'Forbidden upstream playlist' }, 403);
     }
 
@@ -2637,7 +2929,9 @@ async function handleCloudflareLiveApi(
           Referer: `${kickOrigin}/`,
           'User-Agent': 'Mozilla/5.0',
         }
-      : { 'User-Agent': 'Mozilla/5.0' };
+      : isCfXAuthHost(targetChildUrl)
+        ? buildCfXLiveKeyHeaders(env)
+        : { 'User-Agent': 'Mozilla/5.0' };
     try {
       const cRes = await fetchWithCfTimeout(
         targetChildUrl,
@@ -2663,8 +2957,13 @@ async function handleCloudflareLiveApi(
         finalChildUrl,
         { stripEndList }
       );
-      if (isOriginRestrictedChild || isOriginRestrictedCfHlsHost(finalChildUrl)) {
-        normalizedChild = await rewriteCfOriginRestrictedChildPlaylist(normalizedChild, sid, env);
+      if (isLive1Session || isOriginRestrictedChild || isOriginRestrictedCfHlsHost(finalChildUrl)) {
+        normalizedChild = await rewriteCfOriginRestrictedChildPlaylist(
+          normalizedChild,
+          sid,
+          env,
+          isLive1Session
+        );
       }
       return new Response(method === 'HEAD' ? null : normalizedChild, {
         status: 200,
@@ -2678,7 +2977,9 @@ async function handleCloudflareLiveApi(
     }
   }
 
-  const hlsSegMatch = url.pathname.match(/^\/api\/s\/hls\/((?:hls2|ext)_[A-Za-z0-9]+)\/seg$/);
+  const hlsSegMatch = url.pathname.match(
+    /^\/api\/s\/hls\/((?:hls2|ext|live1)_[A-Za-z0-9]+)\/seg$/
+  );
   if (hlsSegMatch && (method === 'GET' || method === 'HEAD')) {
     if (!assertCfInternalPlayerRequest(request, url, true)) {
       return jsonResp({ error: 'Direct link access is disabled' }, 403);
@@ -2705,12 +3006,17 @@ async function handleCloudflareLiveApi(
 
     let realSegUrl = '';
     try {
-      realSegUrl = new TextDecoder().decode(fromBase64Url(encodedU));
+      realSegUrl = await unsealCfUrlToken(encodedU, sid, env);
     } catch {
       return jsonResp({ error: 'Invalid segment reference' }, 400);
     }
-    const isXKey = isXLiveVideoKeyCfUrl(realSegUrl);
-    if (!isOriginRestrictedCfHlsHost(realSegUrl) && !isXKey) {
+    const isLive1Session = sid.startsWith('live1_');
+    const isXKey = isXLiveVideoKeyCfUrl(realSegUrl) || isCfXAuthHost(realSegUrl);
+    if (
+      !isOriginRestrictedCfHlsHost(realSegUrl) &&
+      !isXKey &&
+      !(isLive1Session && isSafeCfPublicHttpsUrl(realSegUrl))
+    ) {
       return jsonResp({ error: 'Forbidden upstream segment' }, 403);
     }
 

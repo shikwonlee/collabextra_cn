@@ -53,12 +53,12 @@ const INFO_CARDS: InfoCardItem[] = [
     id: 'live-playback-info',
     index: '02.',
     title: 'Live Playback Information',
-    summary: 'Adaptive HLS streaming, DVR rewind, and live playback notes.',
+    summary: 'HD live streaming, audio controls, stream availability, and troubleshooting tips.',
     eyebrow: 'Live Playback',
     body: [
-      'CollabEXTRA delivers the PBB EXTRA live broadcast using adaptive HLS playback with live DVR scrubbing and real-time viewer chat.',
-      'If you experience buffering, stream interruptions, loading delays, or sudden disconnections, we sincerely apologize for the inconvenience. These issues may occur due to upstream source stability, network conditions, or unexpected technical difficulties.',
-      'If playback stalls or encounters an error, please try refreshing the page or reloading the player to reconnect to the latest available broadcast edge.',
+      'CollabEXTRA streams the PBB EXTRA live broadcast in up to 1080p HD with real-time viewer chat, quality selection, Picture-in-Picture, and instant link sharing.',
+      'Live streams start muted for smooth browser autoplay — tap or click the player or volume icon to unmute audio. Live availability follows the active broadcast schedule and will show offline when no broadcast is airing.',
+      'If you experience buffering, loading delays, or sudden disconnections, this may be due to upstream broadcast stability or network conditions. Use the player retry button or refresh the page to reconnect.',
       'Thank you for watching with CollabEXTRA!',
     ],
   },
@@ -260,7 +260,7 @@ export function LiveView({ streams, onSelectStream }: LiveViewProps) {
                     </h2>
                     {isSingle && (
                       <p className="text-xs sm:text-sm text-[#64645E] dark:text-[#A3A39B] leading-relaxed">
-                        Watch the {stream.title} live broadcast feed with real-time chat, DVR rewind, and instant sharing.
+                        Watch the {stream.title} live broadcast in real time with viewer chat, quality controls, and instant sharing.
                       </p>
                     )}
 

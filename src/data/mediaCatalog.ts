@@ -34,8 +34,7 @@ export const INITIAL_LIVE_STREAMS: VideoItem[] = [
     publishedAt: 'Live',
     description: 'PBB EXTRA live stream.',
     thumbnailSrc: '',
-    videoUrl:
-      'https://prod-fastly-p.video.pscp.tv/Transcoding/v1/hls/2vyKVWgmYYpXXK/non_transcode/pdxa/x-media-live-stream-pdxa/tw_master_dynamic_delta.m3u8?type=live&ladder=la1',
+    videoUrl: '/api/edge-fetch/live1/master.m3u8',
     streamType: 'hls',
     isLive: true,
   },

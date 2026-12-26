@@ -129,6 +129,11 @@ export function isDynamicHlsFeedUrl(rawUrl?: string): boolean {
   return /^\/api\/edge-fetch\/(hls2)\/master\.m3u8(?:\?.*)?$/.test(rawUrl.trim());
 }
 
+export function isServerManagedHlsFeedUrl(rawUrl?: string): boolean {
+  if (!rawUrl) return false;
+  return /^\/api\/edge-fetch\/(live1)\/master\.m3u8(?:\?.*)?$/.test(rawUrl.trim());
+}
+
 export function extractXStreamTarget(
   rawUrl?: string
 ): { type: 'profile'; handle: string } | { type: 'broadcast'; broadcastId: string } | null {
@@ -530,6 +535,7 @@ export async function requestServerStreamSession(params: {
 }): Promise<ServerStreamSessionResponse | null> {
   const camId = extractEdgeCamIdFromUrl(params.url);
   const isDynamicHls = isDynamicHlsFeedUrl(params.url);
+  const isServerManagedHls = isServerManagedHlsFeedUrl(params.url);
   const isXStream = isXStreamUrl(params.url);
   if (isDynamicHls && !params.resync) {
     const cached = readCachedDirectHlsSession(params.url);
@@ -542,13 +548,14 @@ export async function requestServerStreamSession(params: {
   }
 
   const isSameOriginNode =
-    isDynamicHls || isXStream ? true : await detectSameOriginNodeBackend();
-  const allCandidates = isDynamicHls
-    ? ['']
-    : getOrderedEdgeProxyCandidates(isSameOriginNode, {
-        camId,
-        preferSameOriginFirst: isSameOriginNode,
-      });
+    isDynamicHls || isServerManagedHls || isXStream ? true : await detectSameOriginNodeBackend();
+  const allCandidates =
+    isDynamicHls || isServerManagedHls
+      ? ['']
+      : getOrderedEdgeProxyCandidates(isSameOriginNode, {
+          camId,
+          preferSameOriginFirst: isSameOriginNode,
+        });
   const candidates = allCandidates.filter((origin) => !isProxyUrlUnsupported(origin, params.url));
   const finalCandidates = candidates.length > 0 ? candidates : allCandidates;
   if (finalCandidates.length === 0) return null;

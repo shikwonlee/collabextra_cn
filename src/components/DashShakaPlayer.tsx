@@ -38,6 +38,7 @@ import {
   subscribeDvrEvictions,
   updateLiveDvrSessionMeta,
 } from '../utils/liveDvrStore';
+import { HlsLiveDvrController } from '../utils/hlsLiveDvr';
 import {
   clearCachedDirectHlsSession,
   createDynamicHlsPlaylistTracker,
@@ -3022,6 +3023,9 @@ export function DashShakaPlayer({
       let hlsLoadStopped = false;
       let pausedStopTimer: number | null = null;
       const hlsAbort = new AbortController();
+      const hlsDvrController = dvrSessionId
+        ? new HlsLiveDvrController(dvrSessionId, src)
+        : null;
 
       const isInPiPMode = () => {
         const wv = videoEl as WebkitVideoElement;
@@ -3155,10 +3159,10 @@ export function DashShakaPlayer({
             abrEwmaSlowLive: mobile ? 7.0 : 9.0,
             maxBufferLength: mobile ? 16 : 24,
             maxMaxBufferLength: mobile ? 32 : 48,
-            backBufferLength: mobile ? 30 : 60,
-            liveBackBufferLength: mobile ? 30 : 60,
+            backBufferLength: mobile ? 45 : 90,
+            liveBackBufferLength: mobile ? 45 : 90,
             liveSyncDurationCount: mobile ? 3 : 2,
-            liveMaxLatencyDurationCount: mobile ? 10 : 8,
+            liveMaxLatencyDurationCount: hlsDvrController ? Infinity : mobile ? 10 : 8,
             maxBufferSize: mobile ? 90_000_000 : 200_000_000,
             maxBufferHole: 0.5,
             nudgeOffset: 0.2,
@@ -3173,6 +3177,12 @@ export function DashShakaPlayer({
             fragLoadingTimeOut: 25_000,
             fragLoadingMaxRetry: 6,
             fragLoadingRetryDelay: 600,
+            ...(hlsDvrController
+              ? {
+                  pLoader: hlsDvrController.createPlaylistLoaderClass() as never,
+                  fLoader: hlsDvrController.createFragmentLoaderClass() as never,
+                }
+              : {}),
           });
           hlsRef.current = hls;
 
@@ -3485,6 +3495,7 @@ export function DashShakaPlayer({
         window.removeEventListener('pointerdown', handleFirstGestureUnmute, true);
         window.removeEventListener('click', handleFirstGestureUnmute, true);
         window.removeEventListener('keydown', handleFirstGestureUnmute, true);
+        hlsDvrController?.dispose();
         if (hls) {
           hls.destroy();
           hls = null;
@@ -3882,7 +3893,7 @@ export function DashShakaPlayer({
         playerRef.current = null;
       }
     };
-  }, [clearHideTimer, reloadNonce, scheduleAutoHide, src, streamType, syncResolutionText, syncTracksFromPlayer]);
+  }, [clearHideTimer, dvrSessionId, reloadNonce, scheduleAutoHide, src, streamType, syncResolutionText, syncTracksFromPlayer]);
 
   // Track fullscreen state
   useEffect(() => {
@@ -4077,7 +4088,29 @@ export function DashShakaPlayer({
       const seekEnd = sk.end(sk.length - 1);
       if (!Number.isFinite(seekStart) || !Number.isFinite(seekEnd) || seekEnd <= 0) return null;
       const cur = videoEl.currentTime;
-      const effectiveMin = seekStart;
+      let effectiveMin = seekStart;
+      if (usingNativeHlsRef.current) {
+        if (dvrAnchorTimeRef.current === null && Number.isFinite(cur) && cur > 0) {
+          const savedAnchor = activeDashDvrState?.anchorPeriodSec;
+          if (
+            typeof savedAnchor === 'number' &&
+            Number.isFinite(savedAnchor) &&
+            savedAnchor >= seekStart &&
+            savedAnchor < cur
+          ) {
+            dvrAnchorTimeRef.current = savedAnchor;
+          } else {
+            dvrAnchorTimeRef.current = Math.max(seekStart, cur - 4);
+            if (activeDashDvrState) {
+              activeDashDvrState.anchorPeriodSec = dvrAnchorTimeRef.current;
+              updateLiveDvrSessionMeta(activeDashDvrState.sessionId, {
+                anchorPeriodSec: dvrAnchorTimeRef.current,
+              });
+            }
+          }
+        }
+        effectiveMin = Math.max(seekStart, dvrAnchorTimeRef.current ?? seekStart);
+      }
       const effectiveMax = Math.max(effectiveMin, seekEnd);
       const durationSec = Math.max(0, effectiveMax - effectiveMin);
       const currentSec = Math.max(0, Math.min(durationSec, cur - effectiveMin));

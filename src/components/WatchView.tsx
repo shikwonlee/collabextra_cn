@@ -1736,7 +1736,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
             ? {
                 liveBackBufferLength: 60,
                 liveSyncDurationCount: 3,
-                liveMaxLatencyDurationCount: 10,
+                liveMaxLatencyDurationCount: hlsDvrController ? Infinity : 10,
                 liveSyncOnStallIncrease: 1,
               }
             : isLiveStream

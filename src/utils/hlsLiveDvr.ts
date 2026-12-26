@@ -93,6 +93,11 @@ function normalizeTimelineKey(url: string): string {
   }
 }
 
+function getTimelineVariantSuffix(timelineKey: string): string {
+  const match = timelineKey.match(/(\/p\/\d+\.m3u8)$/);
+  return match ? match[1] : '';
+}
+
 function rewriteTagUri(line: string, baseUrl: string): string {
   return line.replace(/URI="([^"]+)"/g, (_match, rawUri: string) => {
     return `URI="${resolveUri(rawUri, baseUrl)}"`;
@@ -233,6 +238,7 @@ export class HlsLiveDvrController {
   readonly sessionId: string;
   readonly streamId: string;
   private timelines = new Map<string, AccumulatedHlsTimeline>();
+  private anchorMediaSequence: number | null = null;
   private totalDurationSeconds = 0;
   private hydrationPromise: Promise<void> | null = null;
   private hydrated = false;
@@ -259,6 +265,7 @@ export class HlsLiveDvrController {
 
   reset(): void {
     this.timelines.clear();
+    this.anchorMediaSequence = null;
     this.totalDurationSeconds = 0;
   }
 
@@ -331,6 +338,12 @@ export class HlsLiveDvrController {
                 tl.segments.length > 0
               ) {
                 this.timelines.set(k, tl);
+                if (
+                  this.anchorMediaSequence === null ||
+                  tl.baseMediaSequence < this.anchorMediaSequence
+                ) {
+                  this.anchorMediaSequence = tl.baseMediaSequence;
+                }
                 const dur = tl.segments.reduce((acc, seg) => acc + (seg.duration || 0), 0);
                 if (dur > this.totalDurationSeconds) {
                   this.totalDurationSeconds = dur;
@@ -379,9 +392,12 @@ export class HlsLiveDvrController {
 
     let timeline = this.timelines.get(timelineKey);
     if (!timeline && this.timelines.size > 0) {
-      // Adopt resumed timeline even if server session minted a new virtual playlist URL
+      const targetSuffix = getTimelineVariantSuffix(timelineKey);
+      // 1) Prefer adopting a resumed timeline from the same variant across session reauth/reload
       for (const [oldKey, candidate] of this.timelines.entries()) {
+        const sameVariant = !targetSuffix || getTimelineVariantSuffix(oldKey) === targetSuffix;
         if (
+          sameVariant &&
           parsed.mediaSequence + parsed.segments.length >= candidate.lastUpstreamLastSeq &&
           parsed.mediaSequence - candidate.lastUpstreamLastSeq <= 1800
         ) {
@@ -391,14 +407,73 @@ export class HlsLiveDvrController {
           break;
         }
       }
+
+      // 2) On quality switch within a session, anchor to the same join-time sequence if still in window,
+      //    otherwise clone pre-switch history from an existing timeline with a discontinuity marker
+      if (!timeline) {
+        if (
+          this.anchorMediaSequence !== null &&
+          parsed.mediaSequence <= this.anchorMediaSequence &&
+          parsed.mediaSequence + parsed.segments.length > this.anchorMediaSequence
+        ) {
+          const keepStartIdx = Math.max(0, this.anchorMediaSequence - parsed.mediaSequence);
+          const initialSegs = parsed.segments.slice(keepStartIdx);
+          timeline = {
+            baseMediaSequence: parsed.mediaSequence + keepStartIdx,
+            versionLine: parsed.versionLine,
+            targetDuration: parsed.targetDuration,
+            segments: initialSegs,
+            lastUpstreamFirstSeq: parsed.mediaSequence,
+            lastUpstreamLastSeq: parsed.mediaSequence + parsed.segments.length - 1,
+          };
+          this.timelines.set(timelineKey, timeline);
+        } else {
+          for (const candidate of this.timelines.values()) {
+            if (
+              parsed.mediaSequence + parsed.segments.length >= candidate.lastUpstreamLastSeq &&
+              parsed.mediaSequence - candidate.lastUpstreamLastSeq <= 1800
+            ) {
+              const cloned: AccumulatedHlsTimeline = {
+                baseMediaSequence: candidate.baseMediaSequence,
+                versionLine: candidate.versionLine,
+                targetDuration: Math.max(candidate.targetDuration, parsed.targetDuration),
+                segments: candidate.segments.map((s) => ({ ...s })),
+                lastUpstreamFirstSeq: candidate.lastUpstreamFirstSeq,
+                lastUpstreamLastSeq: candidate.lastUpstreamLastSeq,
+                hasEvicted: candidate.hasEvicted,
+              };
+              const upstreamStart = parsed.mediaSequence;
+              const appendFromIdx = cloned.lastUpstreamLastSeq - upstreamStart + 1;
+              if (appendFromIdx >= 0 && appendFromIdx < parsed.segments.length) {
+                for (let i = appendFromIdx; i < parsed.segments.length; i += 1) {
+                  const nextSeg = { ...parsed.segments[i] };
+                  if (i === appendFromIdx) {
+                    nextSeg.discontinuityBefore = true;
+                  }
+                  cloned.segments.push(nextSeg);
+                }
+                cloned.lastUpstreamFirstSeq = upstreamStart;
+                cloned.lastUpstreamLastSeq = upstreamStart + parsed.segments.length - 1;
+              }
+              this.timelines.set(timelineKey, cloned);
+              timeline = cloned;
+              break;
+            }
+          }
+        }
+      }
     }
 
     if (!timeline) {
-      // Keep the latest ~6 segments at join time so hls.js liveSyncDurationCount=3 never starves on startup
+      // Anchor DVR right where the user started watching (last ~6 segments so liveSyncDurationCount never starves)
       const keepStartIdx = Math.max(0, parsed.segments.length - 6);
       const initialSegs = parsed.segments.slice(keepStartIdx);
+      const baseSeq = parsed.mediaSequence + keepStartIdx;
+      if (this.anchorMediaSequence === null || baseSeq < this.anchorMediaSequence) {
+        this.anchorMediaSequence = baseSeq;
+      }
       timeline = {
-        baseMediaSequence: parsed.mediaSequence + keepStartIdx,
+        baseMediaSequence: baseSeq,
         versionLine: parsed.versionLine,
         targetDuration: parsed.targetDuration,
         segments: initialSegs,

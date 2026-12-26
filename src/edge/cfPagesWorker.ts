@@ -2537,13 +2537,17 @@ interface CfCompiledChildTemplate {
 
 function compileCfChildPlaylistTemplate(
   normalizedChild: string,
-  proxyAllSegments = false
+  proxyAllSegments = false,
+  relativeBaseDir = ''
 ): CfCompiledChildTemplate {
   const dirBases: string[] = [];
   const dirTokenByBase = new Map<string, string>();
   const fullUrls: string[] = [];
   const fullTokenByUrl = new Map<string, string>();
   const originCache = new Map<string, boolean>();
+  const canUseRelativeBase =
+    Boolean(relativeBaseDir) &&
+    (proxyAllSegments || isOriginRestrictedCfUrlCached(relativeBaseDir, originCache));
 
   const allocDirToken = (baseUrl: string): string => {
     let tok = dirTokenByBase.get(baseUrl);
@@ -2579,6 +2583,10 @@ function compileCfChildPlaylistTemplate(
       continue;
     }
     if (trimmed.charCodeAt(0) === 35) {
+      if (trimmed.startsWith('#EXTINF:')) {
+        output[i] = line;
+        continue;
+      }
       const isPlaylistTag =
         trimmed.startsWith('#EXT-X-MEDIA') ||
         trimmed.startsWith('#EXT-X-I-FRAME-STREAM-INF') ||
@@ -2605,6 +2613,18 @@ function compileCfChildPlaylistTemplate(
         output[i] = line;
       }
       continue;
+    }
+
+    if (
+      canUseRelativeBase &&
+      trimmed.startsWith(relativeBaseDir) &&
+      trimmed.indexOf('?', relativeBaseDir.length) < 0
+    ) {
+      const relPath = trimmed.slice(relativeBaseDir.length);
+      if (isFastSimpleRelSegment(relPath)) {
+        output[i] = relPath;
+        continue;
+      }
     }
 
     if (
@@ -2844,11 +2864,28 @@ function buildCfFastChildEntry(
   const normalizedChild = absolutizeCfMasterPlaylist(preTrimmedChild, finalChildUrl, {
     stripEndList,
   });
+  let fallbackBaseDir = '';
+  if (relativeBaseDir) {
+    try {
+      const resolvedBase = new URL('.', finalChildUrl).toString();
+      if (resolvedBase === relativeBaseDir) {
+        fallbackBaseDir = relativeBaseDir;
+      }
+    } catch {
+      fallbackBaseDir = '';
+    }
+  }
   return {
     normalizedChild,
     needsProxyRewrite,
     ...(needsProxyRewrite
-      ? { compiledTemplate: compileCfChildPlaylistTemplate(normalizedChild, proxyAllSegments) }
+      ? {
+          compiledTemplate: compileCfChildPlaylistTemplate(
+            normalizedChild,
+            proxyAllSegments,
+            fallbackBaseDir
+          ),
+        }
       : {}),
     fetchedAtMs: Date.now(),
   };
@@ -3963,6 +4000,7 @@ async function handleCloudflareLiveApi(
       : isCfXAuthHost(targetChildUrl)
         ? buildCfXLiveKeyHeaders(env)
         : { 'User-Agent': 'Mozilla/5.0' };
+    let phase = 'init';
     try {
       const canCoalesceChild = !hlsMsn && !hlsPart;
       const cacheKey = `${expectedPathDir ? 'rel' : 'abs'}|${isLive1Session ? 'live1' : evFlag}|${targetChildUrl}`;
@@ -3975,14 +4013,30 @@ async function handleCloudflareLiveApi(
         let pending = canCoalesceChild ? cfChildPlaylistInFlight.get(cacheKey) : undefined;
         if (!pending) {
           pending = (async () => {
-            const cRes = await fetchWithCfTimeout(
-              targetChildUrl,
-              {
-                method: 'GET',
-                headers: childFetchHeaders,
-              },
-              8500
-            );
+            phase = 'fetch';
+            let cRes: Response;
+            try {
+              cRes = await fetchWithCfTimeout(
+                targetChildUrl,
+                {
+                  method: 'GET',
+                  headers: childFetchHeaders,
+                },
+                8500
+              );
+            } catch (firstErr) {
+              if (firstErr instanceof Error && firstErr.name === 'AbortError') {
+                throw firstErr;
+              }
+              cRes = await fetchWithCfTimeout(
+                targetChildUrl,
+                {
+                  method: 'GET',
+                  headers: childFetchHeaders,
+                },
+                6500
+              );
+            }
             if (!cRes.ok) {
               return {
                 ok: false as const,
@@ -3990,7 +4044,9 @@ async function handleCloudflareLiveApi(
                 reauth: cRes.status === 401 || cRes.status === 403 || cRes.status === 410,
               };
             }
+            phase = 'read';
             const rawChild = await cRes.text();
+            phase = 'compile';
             const stripEndList = isKickChild && isEventUrl && (await isCfKickChannelStillLive('hls2', env));
             const finalChildUrl = cRes.url || targetChildUrl;
             const needsProxyRewrite =
@@ -4027,6 +4083,7 @@ async function handleCloudflareLiveApi(
         cachedEntry = fetchResult.entry;
       }
 
+      phase = 'render';
       let responseBody: string | null = null;
       if (method !== 'HEAD') {
         responseBody = cachedEntry.needsProxyRewrite
@@ -4048,8 +4105,21 @@ async function handleCloudflareLiveApi(
           'cache-control': 'no-store, no-cache, must-revalidate',
         },
       });
-    } catch {
-      return jsonResp({ error: 'Upstream playlist error' }, 502);
+    } catch (err) {
+      const errName = err instanceof Error ? err.name : 'Error';
+      const errDetail =
+        err instanceof Error && err.message
+          ? err.message.replace(/https?:\/\/\S+/gi, '[url]').slice(0, 80)
+          : '';
+      return jsonResp(
+        {
+          error: 'Upstream playlist error',
+          phase,
+          errName,
+          ...(errDetail ? { errDetail } : {}),
+        },
+        502
+      );
     }
   }
 

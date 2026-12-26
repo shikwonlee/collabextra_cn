@@ -3023,6 +3023,14 @@ export function DashShakaPlayer({
       let pausedStopTimer: number | null = null;
       const hlsAbort = new AbortController();
 
+      const isInPiPMode = () => {
+        const wv = videoEl as WebkitVideoElement;
+        return (
+          document.pictureInPictureElement === videoEl ||
+          wv.webkitPresentationMode === 'picture-in-picture'
+        );
+      };
+
       const clearPausedStopTimer = () => {
         if (pausedStopTimer !== null) {
           window.clearTimeout(pausedStopTimer);
@@ -3032,7 +3040,7 @@ export function DashShakaPlayer({
 
       const pauseHlsBackgroundLoad = () => {
         clearPausedStopTimer();
-        if (!hls || hlsLoadStopped || !videoEl.paused) return;
+        if (!hls || hlsLoadStopped || !videoEl.paused || isInPiPMode()) return;
         hlsLoadStopped = true;
         hls.stopLoad();
       };
@@ -3041,7 +3049,7 @@ export function DashShakaPlayer({
         clearPausedStopTimer();
         pausedStopTimer = window.setTimeout(() => {
           pausedStopTimer = null;
-          if (!cancelled && videoEl.paused) {
+          if (!cancelled && videoEl.paused && !isInPiPMode()) {
             pauseHlsBackgroundLoad();
           }
         }, delayMs);
@@ -3319,8 +3327,11 @@ export function DashShakaPlayer({
         onPlayingChangeRef.current(false);
         clearHideTimer();
         onControlsVisibilityChangeRef.current(true);
+        if (isInPiPMode()) {
+          return;
+        }
         if (document.visibilityState === 'hidden') {
-          pauseHlsBackgroundLoad();
+          schedulePausedHlsStop(2_000);
         } else {
           schedulePausedHlsStop(15_000);
         }
@@ -3329,15 +3340,28 @@ export function DashShakaPlayer({
       const handleVideoSeeking = () => {
         if (cancelled) return;
         resumeHlsLoad();
-        if (videoEl.paused) {
+        if (videoEl.paused && !isInPiPMode()) {
           schedulePausedHlsStop(15_000);
         }
       };
 
       const handleVisibilityChangeForHls = () => {
         if (cancelled) return;
+        if (isInPiPMode()) {
+          resumeHlsLoad();
+          return;
+        }
         if (document.visibilityState === 'hidden' && videoEl.paused) {
-          pauseHlsBackgroundLoad();
+          schedulePausedHlsStop(2_000);
+        } else if (document.visibilityState === 'visible' && !videoEl.paused) {
+          resumeHlsLoad();
+        }
+      };
+
+      const handlePiPHlsSync = () => {
+        if (cancelled) return;
+        if (isInPiPMode() || !videoEl.paused) {
+          resumeHlsLoad();
         }
       };
 
@@ -3427,6 +3451,9 @@ export function DashShakaPlayer({
       videoEl.addEventListener('resize', handleLoadedMetadata);
       videoEl.addEventListener('volumechange', handleVolumeEvent);
 
+      videoEl.addEventListener('enterpictureinpicture', handlePiPHlsSync);
+      videoEl.addEventListener('leavepictureinpicture', handlePiPHlsSync);
+      videoEl.addEventListener('webkitpresentationmodechanged', handlePiPHlsSync);
       document.addEventListener('visibilitychange', handleVisibilityChangeForHls);
       window.addEventListener('pointerdown', handleFirstGestureUnmute, true);
       window.addEventListener('click', handleFirstGestureUnmute, true);
@@ -3451,6 +3478,9 @@ export function DashShakaPlayer({
         videoEl.removeEventListener('loadedmetadata', handleLoadedMetadata);
         videoEl.removeEventListener('resize', handleLoadedMetadata);
         videoEl.removeEventListener('volumechange', handleVolumeEvent);
+        videoEl.removeEventListener('enterpictureinpicture', handlePiPHlsSync);
+        videoEl.removeEventListener('leavepictureinpicture', handlePiPHlsSync);
+        videoEl.removeEventListener('webkitpresentationmodechanged', handlePiPHlsSync);
         document.removeEventListener('visibilitychange', handleVisibilityChangeForHls);
         window.removeEventListener('pointerdown', handleFirstGestureUnmute, true);
         window.removeEventListener('click', handleFirstGestureUnmute, true);
@@ -3882,10 +3912,16 @@ export function DashShakaPlayer({
 
     videoEl.disablePictureInPicture = false;
     videoEl.autoPictureInPicture = true;
+    if (isIosDevice()) {
+      videoEl.disableRemotePlayback = true;
+    }
 
     const refreshPiPSupport = () => {
       videoEl.disablePictureInPicture = false;
       videoEl.autoPictureInPicture = true;
+      if (isIosDevice()) {
+        videoEl.disableRemotePlayback = true;
+      }
       const standardSupported =
         typeof document !== 'undefined' &&
         Boolean(document.pictureInPictureEnabled) &&
@@ -3902,18 +3938,23 @@ export function DashShakaPlayer({
     const handleEnterPiP = () => {
       onPiPTransitionStartRef.current?.();
       setIsPiP(true);
+      if (!userPausedRef.current && videoEl.paused) {
+        void videoEl.play().catch(() => {});
+      }
     };
 
     const handleLeavePiP = () => {
+      onPiPTransitionStartRef.current?.();
       setIsPiP(false);
     };
 
     const handleWebkitPresentationChange = () => {
       const active = videoEl.webkitPresentationMode === 'picture-in-picture';
-      if (active) {
-        onPiPTransitionStartRef.current?.();
-      }
+      onPiPTransitionStartRef.current?.();
       setIsPiP(active);
+      if (active && !userPausedRef.current && videoEl.paused) {
+        void videoEl.play().catch(() => {});
+      }
     };
 
     // Keep playback active when leaving browser into OS PiP if the user did not manually pause
@@ -4578,8 +4619,12 @@ export function DashShakaPlayer({
 
     videoEl.disablePictureInPicture = false;
     videoEl.autoPictureInPicture = true;
+    if (isIosDevice()) {
+      videoEl.disableRemotePlayback = true;
+    }
 
     if (document.pictureInPictureElement === videoEl) {
+      onPiPTransitionStartRef.current?.();
       void document
         .exitPictureInPicture()
         .then(() => setIsPiP(false))
@@ -4589,6 +4634,7 @@ export function DashShakaPlayer({
     }
 
     if (videoEl.webkitPresentationMode === 'picture-in-picture') {
+      onPiPTransitionStartRef.current?.();
       try {
         videoEl.webkitSetPresentationMode?.('inline');
       } catch {
@@ -4599,7 +4645,27 @@ export function DashShakaPlayer({
       return;
     }
 
+    if (videoEl.readyState < 1) {
+      showPipHint('Video is still loading — try PiP again in a moment');
+      revealControls();
+      return;
+    }
+
     onPiPTransitionStartRef.current?.();
+
+    const enterAndroidVideoFullscreenPiP = async () => {
+      const currentFs = getFullscreenElement();
+      if (currentFs && currentFs !== videoEl) {
+        await exitDocumentFullscreen();
+      }
+      const entered = getFullscreenElement() === videoEl || (await requestElementFullscreen(videoEl));
+      if (entered) {
+        void lockLandscapeOrientation();
+        showPipHint('Swipe up or press Home for Picture-in-Picture');
+      } else {
+        showPipHint('Picture-in-Picture is unavailable on this browser');
+      }
+    };
 
     // Unmute & ensure active playback BEFORE entering PiP so iOS & Android grant background OS PiP audio focus
     if (videoEl.muted) {
@@ -4643,39 +4709,37 @@ export function DashShakaPlayer({
         .catch(() => {
           setIsPiP(false);
           if (isMobileDevice()) {
-            void lockLandscapeOrientation();
-            showPipHint('Swipe up / press Home while fullscreen for Picture-in-Picture');
+            void enterAndroidVideoFullscreenPiP();
+          } else {
+            showPipHint('Picture-in-Picture was blocked by your browser');
           }
         });
       revealControls();
       return;
     }
 
-    // 3) Mobile fallback (keep stage wrapper UI intact; never hijack fullscreen onto raw <video>)
+    // 3) iOS fallback: native video fullscreen exposes OS PiP button & Home-swipe auto-PiP
     if (isIosDevice() && typeof videoEl.webkitEnterFullscreen === 'function') {
       try {
         videoEl.webkitEnterFullscreen();
       } catch {
-        showPipHint('Swipe up / press Home for Picture-in-Picture');
+        showPipHint('Swipe up or press Home for Picture-in-Picture');
       }
       revealControls();
       return;
     }
 
-    const stageEl = stageRef.current || wrapRef.current;
-    if (!getFullscreenElement() && stageEl) {
-      void requestElementFullscreen(stageEl).then((entered) => {
-        if (entered) {
-          void lockLandscapeOrientation();
-        }
-        showPipHint('Press Home or swipe up while playing for Picture-in-Picture');
-      });
-    } else {
-      void lockLandscapeOrientation();
-      showPipHint('Press Home or swipe up while playing for Picture-in-Picture');
+    // 4) Android mobile fallback: put <video> directly in fullscreen so Android Home-swipe auto-PiP triggers
+    if (isMobileDevice()) {
+      void enterAndroidVideoFullscreenPiP();
+      revealControls();
+      return;
     }
+
+    // 5) Desktop browsers without W3C/WebKit PiP (e.g., Firefox built-in PiP toggle)
+    showPipHint('Use your browser’s Picture-in-Picture toggle or Ctrl+Shift+]');
     revealControls();
-  }, [revealControls, showPipHint, stageRef]);
+  }, [revealControls, showPipHint]);
 
   const handlePointerMove = useCallback(
     (e: PointerEvent<HTMLDivElement>) => {

@@ -3617,7 +3617,7 @@ function buildXLiveKeyHeaders(): Record<string, string> {
   return headers;
 }
 
-const SERVER_MAX_LIVE_MEDIA_SEGMENTS = 10_800;
+const SERVER_MAX_LIVE_MEDIA_SEGMENTS = 450;
 
 function isServerSegmentScopedTag(trimmedTag: string): boolean {
   return (

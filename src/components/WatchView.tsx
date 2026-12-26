@@ -290,8 +290,11 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
   }, [isVodWithStoryline, vodPlaybackId]);
 
   const pipTransitionGraceUntilRef = useRef(0);
-  const markPiPTransition = useCallback(() => {
-    pipTransitionGraceUntilRef.current = Date.now() + 3500;
+  const isPiPActiveRef = useRef(false);
+  const cancelPendingFullscreenExitRef = useRef<(() => void) | null>(null);
+  const markPiPTransition = useCallback((graceMs = 8000) => {
+    pipTransitionGraceUntilRef.current = Date.now() + graceMs;
+    cancelPendingFullscreenExitRef.current?.();
   }, []);
 
   useEffect(() => {
@@ -441,6 +444,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
     videoEl.autoPictureInPicture = true;
 
     if (document.pictureInPictureElement === videoEl) {
+      markPiPTransition(3000);
       void document
         .exitPictureInPicture()
         .then(() => setIsPlayerJsPiP(false))
@@ -449,6 +453,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
     }
 
     if (videoEl.webkitPresentationMode === 'picture-in-picture') {
+      markPiPTransition(3000);
       try {
         videoEl.webkitSetPresentationMode?.('inline');
       } catch {
@@ -458,7 +463,22 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       return;
     }
 
-    markPiPTransition();
+    if (videoEl.readyState < 1) {
+      return;
+    }
+
+    markPiPTransition(8000);
+
+    const enterAndroidVideoFullscreenPiP = async () => {
+      const currentFs = getFullscreenElement();
+      if (currentFs && currentFs !== videoEl) {
+        await exitDocumentFullscreen();
+      }
+      const entered = getFullscreenElement() === videoEl || (await requestElementFullscreen(videoEl));
+      if (entered) {
+        void lockLandscapeOrientation();
+      }
+    };
 
     if (videoEl.muted) {
       videoEl.muted = false;
@@ -491,6 +511,9 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
         .then(() => setIsPlayerJsPiP(true))
         .catch(() => {
           setIsPlayerJsPiP(false);
+          if (isMobileDevice()) {
+            void enterAndroidVideoFullscreenPiP();
+          }
         });
       return;
     }
@@ -504,15 +527,8 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       return;
     }
 
-    const stageEl = stageRef.current;
-    if (!getFullscreenElement() && stageEl) {
-      void requestElementFullscreen(stageEl).then((entered) => {
-        if (entered) {
-          void lockLandscapeOrientation();
-        }
-      });
-    } else {
-      void lockLandscapeOrientation();
+    if (isMobileDevice()) {
+      void enterAndroidVideoFullscreenPiP();
     }
   }, [markPiPTransition]);
 
@@ -709,6 +725,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
 
     const isPiPOrBackgroundTransition = (): boolean => {
       if (typeof document === 'undefined') return false;
+      if (isPiPActiveRef.current) return true;
       if (Date.now() < pipTransitionGraceUntilRef.current) return true;
       if (document.pictureInPictureElement) return true;
       if (document.visibilityState === 'hidden') return true;
@@ -733,6 +750,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
         }
         hadNativeFullscreen = false;
       };
+      cancelPendingFullscreenExitRef.current = cancelPendingDashExit;
 
       const scheduleDashExitIfGenuine = () => {
         if (isPiPOrBackgroundTransition()) {
@@ -779,8 +797,24 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       };
 
       const handleDashEnterPiP = () => {
-        markPiPTransition();
+        isPiPActiveRef.current = true;
+        markPiPTransition(8000);
         cancelPendingDashExit();
+      };
+
+      const handleDashLeavePiP = () => {
+        isPiPActiveRef.current = false;
+        markPiPTransition(3000);
+        cancelPendingDashExit();
+      };
+
+      const handleDashWebkitPresentationChange = (ev: Event) => {
+        const target = ev.target as (HTMLVideoElement & { webkitPresentationMode?: string }) | null;
+        if (target?.webkitPresentationMode === 'picture-in-picture') {
+          handleDashEnterPiP();
+        } else {
+          handleDashLeavePiP();
+        }
       };
 
       document.addEventListener('fullscreenchange', handleDashFullscreenChange);
@@ -789,6 +823,12 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       document.addEventListener('MSFullscreenChange', handleDashFullscreenChange);
       document.addEventListener('webkitendfullscreen', handleDashIosExitFullscreen, true);
       document.addEventListener('enterpictureinpicture', handleDashEnterPiP, true);
+      document.addEventListener('leavepictureinpicture', handleDashLeavePiP, true);
+      document.addEventListener(
+        'webkitpresentationmodechanged',
+        handleDashWebkitPresentationChange,
+        true
+      );
       document.addEventListener('visibilitychange', handleDashWindowBlurOrHidden);
       window.addEventListener('blur', handleDashWindowBlurOrHidden);
 
@@ -806,6 +846,10 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
 
       return () => {
         isCancelled = true;
+        isPiPActiveRef.current = false;
+        if (cancelPendingFullscreenExitRef.current === cancelPendingDashExit) {
+          cancelPendingFullscreenExitRef.current = null;
+        }
         if (dashSettleTimer !== undefined) window.clearTimeout(dashSettleTimer);
         if (dashExitConfirmTimer !== undefined) window.clearTimeout(dashExitConfirmTimer);
         document.removeEventListener('fullscreenchange', handleDashFullscreenChange);
@@ -814,6 +858,12 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
         document.removeEventListener('MSFullscreenChange', handleDashFullscreenChange);
         document.removeEventListener('webkitendfullscreen', handleDashIosExitFullscreen, true);
         document.removeEventListener('enterpictureinpicture', handleDashEnterPiP, true);
+        document.removeEventListener('leavepictureinpicture', handleDashLeavePiP, true);
+        document.removeEventListener(
+          'webkitpresentationmodechanged',
+          handleDashWebkitPresentationChange,
+          true
+        );
         document.removeEventListener('visibilitychange', handleDashWindowBlurOrHidden);
         window.removeEventListener('blur', handleDashWindowBlurOrHidden);
         unlockOrientation();
@@ -1074,6 +1124,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       }
       hadNativeFullscreen = false;
     };
+    cancelPendingFullscreenExitRef.current = cancelPendingNativeExit;
 
     const scheduleNativeExitIfGenuine = () => {
       if (isPiPOrBackgroundTransition()) {
@@ -1123,8 +1174,24 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
     };
 
     const handleNativeEnterPiP = () => {
-      markPiPTransition();
+      isPiPActiveRef.current = true;
+      markPiPTransition(8000);
       cancelPendingNativeExit();
+    };
+
+    const handleNativeLeavePiP = () => {
+      isPiPActiveRef.current = false;
+      markPiPTransition(3000);
+      cancelPendingNativeExit();
+    };
+
+    const handleNativeWebkitPresentationChange = (ev: Event) => {
+      const target = ev.target as (HTMLVideoElement & { webkitPresentationMode?: string }) | null;
+      if (target?.webkitPresentationMode === 'picture-in-picture') {
+        handleNativeEnterPiP();
+      } else {
+        handleNativeLeavePiP();
+      }
     };
 
     const handlePlayerInit = () => {
@@ -1321,6 +1388,12 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
     document.addEventListener('MSFullscreenChange', handleNativeFullscreenChange);
     document.addEventListener('webkitendfullscreen', handleIosNativeExitFullscreen, true);
     document.addEventListener('enterpictureinpicture', handleNativeEnterPiP, true);
+    document.addEventListener('leavepictureinpicture', handleNativeLeavePiP, true);
+    document.addEventListener(
+      'webkitpresentationmodechanged',
+      handleNativeWebkitPresentationChange,
+      true
+    );
     document.addEventListener('visibilitychange', handleNativeWindowBlurOrHidden);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('blur', handleNativeWindowBlurOrHidden);
@@ -1807,8 +1880,18 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       document.removeEventListener('webkitfullscreenchange', handleNativeFullscreenChange);
       document.removeEventListener('mozfullscreenchange', handleNativeFullscreenChange);
       document.removeEventListener('MSFullscreenChange', handleNativeFullscreenChange);
+      isPiPActiveRef.current = false;
+      if (cancelPendingFullscreenExitRef.current === cancelPendingNativeExit) {
+        cancelPendingFullscreenExitRef.current = null;
+      }
       document.removeEventListener('webkitendfullscreen', handleIosNativeExitFullscreen, true);
       document.removeEventListener('enterpictureinpicture', handleNativeEnterPiP, true);
+      document.removeEventListener('leavepictureinpicture', handleNativeLeavePiP, true);
+      document.removeEventListener(
+        'webkitpresentationmodechanged',
+        handleNativeWebkitPresentationChange,
+        true
+      );
       document.removeEventListener('visibilitychange', handleNativeWindowBlurOrHidden);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('blur', handleNativeWindowBlurOrHidden);
@@ -1906,20 +1989,22 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
     };
 
     const handleEnterPiP = () => {
-      markPiPTransition();
+      isPiPActiveRef.current = true;
+      markPiPTransition(8000);
       setIsPlayerJsPiP(true);
     };
 
     const handleLeavePiP = () => {
+      isPiPActiveRef.current = false;
+      markPiPTransition(3000);
       setIsPlayerJsPiP(false);
     };
 
     const handleWebkitPresentationChange = () => {
       if (!boundVideo) return;
       const active = boundVideo.webkitPresentationMode === 'picture-in-picture';
-      if (active) {
-        markPiPTransition();
-      }
+      isPiPActiveRef.current = active;
+      markPiPTransition(active ? 8000 : 3000);
       setIsPlayerJsPiP(active);
     };
 

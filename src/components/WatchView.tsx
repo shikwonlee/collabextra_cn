@@ -11,8 +11,10 @@ import { PlayerjsInstance, VideoItem } from '../types/media';
 import {
   exitDocumentFullscreen,
   getFullscreenElement,
+  isIosDevice,
   isMobileDevice,
   lockLandscapeOrientation,
+  requestElementFullscreen,
   unlockOrientation,
 } from '../utils/device';
 import { HlsLiveDvrController } from '../utils/hlsLiveDvr';
@@ -412,7 +414,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
     }, 2200);
   }, [isDashShaka, shareStatus, video]);
 
-  const togglePlayerJsPiP = useCallback(async () => {
+  const togglePlayerJsPiP = useCallback(() => {
     const videoEl = (playerJsVideoRef.current ||
       playerContainerRef.current?.querySelector('video')) as
       | (HTMLVideoElement & {
@@ -422,47 +424,81 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
           webkitSetPresentationMode?: (
             mode: 'inline' | 'fullscreen' | 'picture-in-picture'
           ) => void;
+          webkitEnterFullscreen?: () => void;
           webkitPresentationMode?: 'inline' | 'fullscreen' | 'picture-in-picture';
         })
       | null;
     if (!videoEl) return;
 
     playerJsVideoRef.current = videoEl;
+    videoEl.disablePictureInPicture = false;
 
-    try {
-      if (document.pictureInPictureElement === videoEl) {
-        await document.exitPictureInPicture();
-        videoEl.disablePictureInPicture = true;
-        setIsPlayerJsPiP(false);
-        return;
-      }
+    if (document.pictureInPictureElement === videoEl) {
+      void document
+        .exitPictureInPicture()
+        .then(() => setIsPlayerJsPiP(false))
+        .catch(() => setIsPlayerJsPiP(false));
+      return;
+    }
 
-      if (videoEl.webkitPresentationMode === 'picture-in-picture') {
+    if (videoEl.webkitPresentationMode === 'picture-in-picture') {
+      try {
         videoEl.webkitSetPresentationMode?.('inline');
-        videoEl.disablePictureInPicture = true;
-        setIsPlayerJsPiP(false);
-        return;
+      } catch {
+        // Ignore exit error
       }
+      setIsPlayerJsPiP(false);
+      return;
+    }
 
-      if (
-        typeof document !== 'undefined' &&
-        document.pictureInPictureEnabled &&
-        typeof videoEl.requestPictureInPicture === 'function'
-      ) {
-        videoEl.disablePictureInPicture = false;
-        await videoEl.requestPictureInPicture();
-        setIsPlayerJsPiP(true);
-      } else if (
-        typeof videoEl.webkitSetPresentationMode === 'function' &&
-        videoEl.webkitSupportsPresentationMode?.('picture-in-picture')
-      ) {
+    if (
+      typeof videoEl.webkitSetPresentationMode === 'function' &&
+      videoEl.webkitSupportsPresentationMode?.('picture-in-picture')
+    ) {
+      try {
         videoEl.webkitSetPresentationMode('picture-in-picture');
         setIsPlayerJsPiP(true);
+        return;
+      } catch {
+        setIsPlayerJsPiP(false);
       }
-    } catch {
-      videoEl.disablePictureInPicture = true;
-      setIsPlayerJsPiP(false);
     }
+
+    if (
+      typeof document !== 'undefined' &&
+      document.pictureInPictureEnabled &&
+      typeof videoEl.requestPictureInPicture === 'function'
+    ) {
+      void videoEl
+        .requestPictureInPicture()
+        .then(() => setIsPlayerJsPiP(true))
+        .catch(() => {
+          setIsPlayerJsPiP(false);
+          if (isMobileDevice()) {
+            void requestElementFullscreen(videoEl as unknown as HTMLElement);
+          }
+        });
+      return;
+    }
+
+    if (videoEl.muted) {
+      videoEl.muted = false;
+      if (videoEl.volume === 0) videoEl.volume = 1;
+    }
+    if (videoEl.paused) {
+      void videoEl.play().catch(() => {});
+    }
+
+    if (isIosDevice() && typeof videoEl.webkitEnterFullscreen === 'function') {
+      try {
+        videoEl.webkitEnterFullscreen();
+      } catch {
+        // Ignore iOS fullscreen fallback errors
+      }
+      return;
+    }
+
+    void requestElementFullscreen(videoEl as unknown as HTMLElement);
   }, []);
 
   const handleSkipAdClick = useCallback(() => {
@@ -656,26 +692,70 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
     let mobileSettled = false;
     let hadNativeFullscreen = Boolean(getFullscreenElement());
 
+    const isPiPOrBackgroundTransition = (): boolean => {
+      if (typeof document === 'undefined') return false;
+      if (document.pictureInPictureElement) return true;
+      if (document.visibilityState === 'hidden') return true;
+      const activeVideo = stageRef.current?.querySelector('video') as
+        | (HTMLVideoElement & { webkitPresentationMode?: string })
+        | null;
+      return activeVideo?.webkitPresentationMode === 'picture-in-picture';
+    };
+
     if (isDashShaka) {
       setPlayerFrameEl(null);
       setIsControlsVisible(true);
 
       let dashSettleTimer: number | undefined;
+      let dashExitConfirmTimer: number | undefined;
 
       const handleDashFullscreenChange = () => {
         if (isCancelled) return;
         const currentFs = getFullscreenElement();
         if (currentFs) {
+          if (dashExitConfirmTimer !== undefined) {
+            window.clearTimeout(dashExitConfirmTimer);
+            dashExitConfirmTimer = undefined;
+          }
           hadNativeFullscreen = true;
         } else if (isMobile && mobileSettled && hadNativeFullscreen) {
-          leaveWatchPage();
+          if (isPiPOrBackgroundTransition()) {
+            hadNativeFullscreen = false;
+            return;
+          }
+          if (dashExitConfirmTimer !== undefined) {
+            window.clearTimeout(dashExitConfirmTimer);
+          }
+          dashExitConfirmTimer = window.setTimeout(() => {
+            dashExitConfirmTimer = undefined;
+            if (isCancelled || getFullscreenElement()) return;
+            if (isPiPOrBackgroundTransition()) {
+              hadNativeFullscreen = false;
+              return;
+            }
+            leaveWatchPage();
+          }, 150);
         }
       };
 
       const handleDashIosExitFullscreen = () => {
-        if (isMobile && !isCancelled) {
-          leaveWatchPage();
+        if (!isMobile || isCancelled) return;
+        if (isPiPOrBackgroundTransition()) {
+          hadNativeFullscreen = false;
+          return;
         }
+        if (dashExitConfirmTimer !== undefined) {
+          window.clearTimeout(dashExitConfirmTimer);
+        }
+        dashExitConfirmTimer = window.setTimeout(() => {
+          dashExitConfirmTimer = undefined;
+          if (isCancelled || getFullscreenElement()) return;
+          if (isPiPOrBackgroundTransition()) {
+            hadNativeFullscreen = false;
+            return;
+          }
+          leaveWatchPage();
+        }, 150);
       };
 
       document.addEventListener('fullscreenchange', handleDashFullscreenChange);
@@ -699,6 +779,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       return () => {
         isCancelled = true;
         if (dashSettleTimer !== undefined) window.clearTimeout(dashSettleTimer);
+        if (dashExitConfirmTimer !== undefined) window.clearTimeout(dashExitConfirmTimer);
         document.removeEventListener('fullscreenchange', handleDashFullscreenChange);
         document.removeEventListener('webkitfullscreenchange', handleDashFullscreenChange);
         document.removeEventListener('mozfullscreenchange', handleDashFullscreenChange);
@@ -959,14 +1040,35 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       if (currentFs) {
         hadNativeFullscreen = true;
       } else if (isMobile && mobileSettled && hadNativeFullscreen) {
-        leaveWatchPage();
+        if (isPiPOrBackgroundTransition()) {
+          hadNativeFullscreen = false;
+          return;
+        }
+        window.setTimeout(() => {
+          if (isCancelled || getFullscreenElement()) return;
+          if (isPiPOrBackgroundTransition()) {
+            hadNativeFullscreen = false;
+            return;
+          }
+          leaveWatchPage();
+        }, 150);
       }
     };
 
     const handleIosNativeExitFullscreen = () => {
-      if (isMobile && !isCancelled) {
-        leaveWatchPage();
+      if (!isMobile || isCancelled) return;
+      if (isPiPOrBackgroundTransition()) {
+        hadNativeFullscreen = false;
+        return;
       }
+      window.setTimeout(() => {
+        if (isCancelled || getFullscreenElement()) return;
+        if (isPiPOrBackgroundTransition()) {
+          hadNativeFullscreen = false;
+          return;
+        }
+        leaveWatchPage();
+      }, 150);
     };
 
     const handlePlayerInit = () => {
@@ -992,7 +1094,18 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
 
     const handlePlayerExitFullscreen = () => {
       if (isMobile && mobileSettled && hadNativeFullscreen && !isCancelled) {
-        leaveWatchPage();
+        if (isPiPOrBackgroundTransition()) {
+          hadNativeFullscreen = false;
+          return;
+        }
+        window.setTimeout(() => {
+          if (isCancelled || getFullscreenElement()) return;
+          if (isPiPOrBackgroundTransition()) {
+            hadNativeFullscreen = false;
+            return;
+          }
+          leaveWatchPage();
+        }, 150);
       }
     };
 
@@ -1696,7 +1809,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
     video.videoUrl,
   ]);
 
-  // Enforce disablePictureInPicture on PlayerJS <video> when not in PiP and track PiP support
+  // Keep disablePictureInPicture=false and track PiP support dynamically on PlayerJS <video>
   useEffect(() => {
     if (isDashShaka) {
       playerJsVideoRef.current = null;
@@ -1720,37 +1833,44 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
         })
       | null = null;
 
+    const refreshBoundPiPSupport = () => {
+      if (!boundVideo) return;
+      boundVideo.disablePictureInPicture = false;
+      const standardSupported =
+        typeof document !== 'undefined' &&
+        Boolean(document.pictureInPictureEnabled) &&
+        typeof boundVideo.requestPictureInPicture === 'function';
+      const webkitSupported =
+        typeof boundVideo.webkitSetPresentationMode === 'function' &&
+        Boolean(boundVideo.webkitSupportsPresentationMode?.('picture-in-picture'));
+      setIsPlayerJsPiPSupported(standardSupported || webkitSupported || isMobileDevice());
+    };
+
     const handleEnterPiP = () => {
       setIsPlayerJsPiP(true);
     };
 
     const handleLeavePiP = () => {
       setIsPlayerJsPiP(false);
-      if (boundVideo) {
-        boundVideo.disablePictureInPicture = true;
-      }
     };
 
     const handleWebkitPresentationChange = () => {
       if (!boundVideo) return;
       const active = boundVideo.webkitPresentationMode === 'picture-in-picture';
       setIsPlayerJsPiP(active);
-      if (!active && document.pictureInPictureElement !== boundVideo) {
-        boundVideo.disablePictureInPicture = true;
-      }
     };
 
     const bindVideoElement = () => {
       const videoEl = containerEl.querySelector('video') as typeof boundVideo;
       if (!videoEl) return;
 
-      if (document.pictureInPictureElement !== videoEl) {
-        videoEl.disablePictureInPicture = true;
-      }
+      videoEl.disablePictureInPicture = false;
 
       if (boundVideo === videoEl) return;
 
       if (boundVideo) {
+        boundVideo.removeEventListener('loadedmetadata', refreshBoundPiPSupport);
+        boundVideo.removeEventListener('canplay', refreshBoundPiPSupport);
         boundVideo.removeEventListener('enterpictureinpicture', handleEnterPiP);
         boundVideo.removeEventListener('leavepictureinpicture', handleLeavePiP);
         boundVideo.removeEventListener(
@@ -1762,15 +1882,10 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
       boundVideo = videoEl;
       playerJsVideoRef.current = videoEl;
 
-      const standardSupported =
-        typeof document !== 'undefined' &&
-        Boolean(document.pictureInPictureEnabled) &&
-        typeof videoEl.requestPictureInPicture === 'function';
-      const webkitSupported =
-        typeof videoEl.webkitSetPresentationMode === 'function' &&
-        Boolean(videoEl.webkitSupportsPresentationMode?.('picture-in-picture'));
-      setIsPlayerJsPiPSupported(standardSupported || webkitSupported);
+      refreshBoundPiPSupport();
 
+      videoEl.addEventListener('loadedmetadata', refreshBoundPiPSupport);
+      videoEl.addEventListener('canplay', refreshBoundPiPSupport);
       videoEl.addEventListener('enterpictureinpicture', handleEnterPiP);
       videoEl.addEventListener('leavepictureinpicture', handleLeavePiP);
       videoEl.addEventListener('webkitpresentationmodechanged', handleWebkitPresentationChange);
@@ -1783,6 +1898,8 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
     return () => {
       observer.disconnect();
       if (boundVideo) {
+        boundVideo.removeEventListener('loadedmetadata', refreshBoundPiPSupport);
+        boundVideo.removeEventListener('canplay', refreshBoundPiPSupport);
         boundVideo.removeEventListener('enterpictureinpicture', handleEnterPiP);
         boundVideo.removeEventListener('leavepictureinpicture', handleLeavePiP);
         boundVideo.removeEventListener(
@@ -1792,7 +1909,6 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
         if (document.pictureInPictureElement === boundVideo) {
           void document.exitPictureInPicture().catch(() => {});
         }
-        boundVideo.disablePictureInPicture = true;
       }
       playerJsVideoRef.current = null;
     };
@@ -2331,7 +2447,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
             onTouchStart={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
-              void togglePlayerJsPiP();
+              togglePlayerJsPiP();
             }}
             aria-label={isPlayerJsPiP ? 'Exit picture-in-picture' : 'Enter picture-in-picture'}
             aria-pressed={isPlayerJsPiP}
@@ -2721,6 +2837,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
           {isDashShaka ? (
             <DashShakaPlayer
               src={video.videoUrl || ''}
+              title={video.title}
               streamType={video.streamType}
               posterUrl={video.thumbnailSrc}
               dvrSessionId={dvrSessionId}

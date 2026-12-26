@@ -26,6 +26,7 @@ import shaka from 'shaka-player';
 import {
   exitDocumentFullscreen,
   getFullscreenElement,
+  isIosDevice,
   isMobileDevice,
   requestElementFullscreen,
 } from '../utils/device';
@@ -68,6 +69,7 @@ import { TimelinePreviewTooltip } from './TimelinePreviewTooltip';
 
 interface DashShakaPlayerProps {
   src: string;
+  title?: string;
   streamType?: string;
   posterUrl?: string;
   dvrSessionId?: string | null;
@@ -2362,6 +2364,7 @@ export async function loadShakaStreamWithFallbacks(options: {
 
 export function DashShakaPlayer({
   src,
+  title,
   streamType,
   posterUrl,
   dvrSessionId,
@@ -2424,6 +2427,8 @@ export function DashShakaPlayer({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPiP, setIsPiP] = useState(false);
   const [isPiPSupported, setIsPiPSupported] = useState(false);
+  const [pipHint, setPipHint] = useState<string | null>(null);
+  const pipHintTimerRef = useRef<number | null>(null);
   const [dvrState, setDvrState] = useState({
     currentSec: 0,
     durationSec: 0,
@@ -3379,23 +3384,28 @@ export function DashShakaPlayer({
     };
   }, []);
 
-  // Track PiP support & enforce disablePictureInPicture on screen when not in PiP
+  // Track PiP support dynamically (iOS Safari reports webkitSupportsPresentationMode only after metadata loads)
+  // and keep disablePictureInPicture=false so mobile OS auto-PiP (Android/iOS) is never blocked.
   useEffect(() => {
     const videoEl = videoRef.current as WebkitVideoElement | null;
     if (!videoEl) return;
 
-    const standardSupported =
-      typeof document !== 'undefined' &&
-      Boolean(document.pictureInPictureEnabled) &&
-      typeof videoEl.requestPictureInPicture === 'function';
-    const webkitSupported =
-      typeof videoEl.webkitSetPresentationMode === 'function' &&
-      Boolean(videoEl.webkitSupportsPresentationMode?.('picture-in-picture'));
+    videoEl.disablePictureInPicture = false;
 
-    setIsPiPSupported(standardSupported || webkitSupported);
-    if (document.pictureInPictureElement !== videoEl) {
-      videoEl.disablePictureInPicture = true;
-    }
+    const refreshPiPSupport = () => {
+      videoEl.disablePictureInPicture = false;
+      const standardSupported =
+        typeof document !== 'undefined' &&
+        Boolean(document.pictureInPictureEnabled) &&
+        typeof videoEl.requestPictureInPicture === 'function';
+      const webkitSupported =
+        typeof videoEl.webkitSetPresentationMode === 'function' &&
+        Boolean(videoEl.webkitSupportsPresentationMode?.('picture-in-picture'));
+
+      setIsPiPSupported(standardSupported || webkitSupported || isMobileDevice());
+    };
+
+    refreshPiPSupport();
 
     const handleEnterPiP = () => {
       setIsPiP(true);
@@ -3403,31 +3413,58 @@ export function DashShakaPlayer({
 
     const handleLeavePiP = () => {
       setIsPiP(false);
-      videoEl.disablePictureInPicture = true;
     };
 
     const handleWebkitPresentationChange = () => {
       const active = videoEl.webkitPresentationMode === 'picture-in-picture';
       setIsPiP(active);
-      if (!active && document.pictureInPictureElement !== videoEl) {
-        videoEl.disablePictureInPicture = true;
-      }
     };
 
+    videoEl.addEventListener('loadedmetadata', refreshPiPSupport);
+    videoEl.addEventListener('loadeddata', refreshPiPSupport);
+    videoEl.addEventListener('canplay', refreshPiPSupport);
+    videoEl.addEventListener('durationchange', refreshPiPSupport);
     videoEl.addEventListener('enterpictureinpicture', handleEnterPiP);
     videoEl.addEventListener('leavepictureinpicture', handleLeavePiP);
     videoEl.addEventListener('webkitpresentationmodechanged', handleWebkitPresentationChange);
 
     return () => {
+      videoEl.removeEventListener('loadedmetadata', refreshPiPSupport);
+      videoEl.removeEventListener('loadeddata', refreshPiPSupport);
+      videoEl.removeEventListener('canplay', refreshPiPSupport);
+      videoEl.removeEventListener('durationchange', refreshPiPSupport);
       videoEl.removeEventListener('enterpictureinpicture', handleEnterPiP);
       videoEl.removeEventListener('leavepictureinpicture', handleLeavePiP);
       videoEl.removeEventListener('webkitpresentationmodechanged', handleWebkitPresentationChange);
+      if (pipHintTimerRef.current !== null) {
+        window.clearTimeout(pipHintTimerRef.current);
+        pipHintTimerRef.current = null;
+      }
       if (document.pictureInPictureElement === videoEl) {
         void document.exitPictureInPicture().catch(() => {});
       }
-      videoEl.disablePictureInPicture = true;
     };
   }, []);
+
+  // Sync MediaSession metadata & playback state so mobile OS PiP / background media controls work properly
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    try {
+      if (typeof MediaMetadata !== 'undefined') {
+        ms.metadata = new MediaMetadata({
+          title: title || 'Live Stream',
+          artist: 'CollabEXTRA',
+          ...(posterUrl
+            ? { artwork: [{ src: posterUrl, sizes: '512x512', type: 'image/jpeg' }] }
+            : {}),
+        });
+      }
+      ms.playbackState = isPlaying ? 'playing' : 'paused';
+    } catch {
+      // Ignore MediaSession errors on restricted browsers
+    }
+  }, [isPlaying, posterUrl, title]);
 
   const getDvrBounds = useCallback(() => {
     const hls = hlsRef.current;
@@ -3965,49 +4002,111 @@ export function DashShakaPlayer({
     revealControls();
   }, [revealControls, stageRef]);
 
-  const togglePictureInPicture = useCallback(async () => {
+  const showPipHint = useCallback((message: string) => {
+    setPipHint(message);
+    if (pipHintTimerRef.current !== null) {
+      window.clearTimeout(pipHintTimerRef.current);
+    }
+    pipHintTimerRef.current = window.setTimeout(() => {
+      pipHintTimerRef.current = null;
+      setPipHint(null);
+    }, 4500);
+  }, []);
+
+  const togglePictureInPicture = useCallback(() => {
     const videoEl = videoRef.current as WebkitVideoElement | null;
     if (!videoEl) return;
 
-    try {
-      if (document.pictureInPictureElement === videoEl) {
-        await document.exitPictureInPicture();
-        videoEl.disablePictureInPicture = true;
-        setIsPiP(false);
-        revealControls();
-        return;
-      }
+    videoEl.disablePictureInPicture = false;
 
-      if (videoEl.webkitPresentationMode === 'picture-in-picture') {
-        videoEl.webkitSetPresentationMode?.('inline');
-        videoEl.disablePictureInPicture = true;
-        setIsPiP(false);
-        revealControls();
-        return;
-      }
-
-      if (
-        typeof document !== 'undefined' &&
-        document.pictureInPictureEnabled &&
-        typeof videoEl.requestPictureInPicture === 'function'
-      ) {
-        videoEl.disablePictureInPicture = false;
-        await videoEl.requestPictureInPicture();
-        setIsPiP(true);
-      } else if (
-        typeof videoEl.webkitSetPresentationMode === 'function' &&
-        videoEl.webkitSupportsPresentationMode?.('picture-in-picture')
-      ) {
-        videoEl.webkitSetPresentationMode('picture-in-picture');
-        setIsPiP(true);
-      }
-    } catch {
-      videoEl.disablePictureInPicture = true;
-      setIsPiP(false);
+    if (document.pictureInPictureElement === videoEl) {
+      void document
+        .exitPictureInPicture()
+        .then(() => setIsPiP(false))
+        .catch(() => setIsPiP(false));
+      revealControls();
+      return;
     }
 
+    if (videoEl.webkitPresentationMode === 'picture-in-picture') {
+      try {
+        videoEl.webkitSetPresentationMode?.('inline');
+      } catch {
+        // Ignore exit error
+      }
+      setIsPiP(false);
+      revealControls();
+      return;
+    }
+
+    // 1) Apple Safari / iOS WebKit native PiP (must run synchronously inside click gesture)
+    if (
+      typeof videoEl.webkitSetPresentationMode === 'function' &&
+      videoEl.webkitSupportsPresentationMode?.('picture-in-picture')
+    ) {
+      try {
+        videoEl.webkitSetPresentationMode('picture-in-picture');
+        setIsPiP(true);
+        revealControls();
+        return;
+      } catch {
+        setIsPiP(false);
+      }
+    }
+
+    // 2) Standard W3C Picture-in-Picture (Desktop & supported mobile browsers)
+    if (
+      typeof document !== 'undefined' &&
+      document.pictureInPictureEnabled &&
+      typeof videoEl.requestPictureInPicture === 'function'
+    ) {
+      void videoEl
+        .requestPictureInPicture()
+        .then(() => setIsPiP(true))
+        .catch(() => {
+          setIsPiP(false);
+          if (isMobileDevice()) {
+            void requestElementFullscreen(videoEl as unknown as HTMLElement);
+          }
+        });
+      revealControls();
+      return;
+    }
+
+    // 3) Mobile fallback (Android Chrome / iOS WKWebView browsers without JS requestPictureInPicture):
+    // Unmute & ensure active playback, then enter native <video> fullscreen so OS Auto-PiP engages cleanly.
+    if (videoEl.muted) {
+      videoEl.muted = false;
+      if (videoEl.volume === 0) {
+        videoEl.volume = 1;
+      }
+      userMutedRef.current = false;
+      setIsMuted(false);
+      setVolume(videoEl.volume);
+    }
+    if (videoEl.paused) {
+      void videoEl.play().catch(() => {});
+    }
+
+    if (isIosDevice() && typeof videoEl.webkitEnterFullscreen === 'function') {
+      try {
+        videoEl.webkitEnterFullscreen();
+      } catch {
+        showPipHint('Tap Fullscreen then swipe home for Picture-in-Picture');
+      }
+      revealControls();
+      return;
+    }
+
+    void requestElementFullscreen(videoEl as unknown as HTMLElement).then((entered) => {
+      if (entered) {
+        showPipHint('Press Home or swipe up for Picture-in-Picture');
+      } else {
+        showPipHint('Tap Fullscreen then press Home for Picture-in-Picture');
+      }
+    });
     revealControls();
-  }, [revealControls]);
+  }, [revealControls, showPipHint]);
 
   const handlePointerMove = useCallback(
     (e: PointerEvent<HTMLDivElement>) => {
@@ -4067,7 +4166,7 @@ export function DashShakaPlayer({
           playsInline
           autoPlay
           muted
-          disablePictureInPicture={!isPiP}
+          disablePictureInPicture={false}
           className="w-full h-full object-contain bg-black pointer-events-none"
         />
       </div>
@@ -4415,7 +4514,7 @@ export function DashShakaPlayer({
             {isPiPSupported && (
               <button
                 type="button"
-                onClick={() => void togglePictureInPicture()}
+                onClick={togglePictureInPicture}
                 aria-label={isPiP ? 'Exit picture-in-picture' : 'Enter picture-in-picture'}
                 aria-pressed={isPiP}
                 title={isPiP ? 'Exit Picture-in-Picture' : 'Picture-in-Picture'}
@@ -4468,6 +4567,15 @@ export function DashShakaPlayer({
           <VolumeX className="w-3.5 h-3.5 shrink-0" />
           <span>Tap to unmute</span>
         </button>
+      )}
+
+      {pipHint && (
+        <div
+          role="status"
+          className="pointer-events-none select-none absolute top-14 left-1/2 -translate-x-1/2 z-40 px-3 py-1.5 rounded-full bg-black/85 border border-white/20 text-white text-[11px] font-medium backdrop-blur-md shadow-xl whitespace-nowrap"
+        >
+          {pipHint}
+        </div>
       )}
     </div>
   );

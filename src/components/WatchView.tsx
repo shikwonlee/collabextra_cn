@@ -38,6 +38,7 @@ import {
   isDashStreamUrl,
   isDynamicHlsFeedUrl,
   isHlsStreamUrl,
+  isXStreamUrl,
   ProtectedStreamSession,
   requestServerStreamSession,
 } from '../utils/streamProtection';
@@ -174,8 +175,12 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
   const playerJsVideoRef = useRef<HTMLVideoElement | null>(null);
   const isDashShaka =
     isDashStreamUrl(video.videoUrl, video.streamType) ||
-    video.id === 'live-pbb-extra-2' ||
-    isDynamicHlsFeedUrl(video.videoUrl);
+    isDynamicHlsFeedUrl(video.videoUrl) ||
+    isXStreamUrl(video.videoUrl) ||
+    video.id === 'live-pbb-extra-2';
+  const isNativeDeltaHls =
+    Boolean(video.isLive) &&
+    /(?:pscp\.tv|master_dynamic_delta|dynamic_delta\.m3u8)/i.test(video.videoUrl || '');
   const dvrSessionId = useMemo(
     () => (video.isLive ? openOrResumeLiveDvrSessionSync(video.id).sessionId : null),
     [video.id, video.isLive]
@@ -1442,14 +1447,15 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
         if (isCancelled) return;
 
         const hlsDvrController =
-          isLiveStream && hlsJsSupported && dvrSessionId
+          isLiveStream && hlsJsSupported && dvrSessionId && !isNativeDeltaHls
             ? new HlsLiveDvrController(dvrSessionId, video.id, dynamicHlsTracker)
             : null;
         activeHlsDvrController = hlsDvrController;
 
         const hlsConfig: Record<string, unknown> = {
-          progressive: true,
-          lowLatencyMode: false,
+          enableWorker: true,
+          progressive: !isNativeDeltaHls,
+          lowLatencyMode: isNativeDeltaHls,
           preferManagedMediaSource: true,
           maxBufferLength: isLiveStream ? 24 : 30,
           backBufferLength: isLiveStream ? 60 : 30,
@@ -1492,14 +1498,18 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
                     pLoader: createProtectedHlsPlaylistLoaderClass(),
                   }
                 : {}),
-          ...(isLiveStream
+          ...(isLiveStream && !isNativeDeltaHls
             ? {
                 liveBackBufferLength: 60,
                 liveSyncDurationCount: 3,
                 liveMaxLatencyDurationCount: 10,
                 liveSyncOnStallIncrease: 1,
               }
-            : {}),
+            : isLiveStream
+              ? {
+                  liveBackBufferLength: 60,
+                }
+              : {}),
         };
 
         const isPhoneViewport =
@@ -1674,6 +1684,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
   }, [
     initialStartSeconds,
     isDashShaka,
+    isNativeDeltaHls,
     leaveWatchPage,
     retrySeed,
     skipSegment,
@@ -1800,7 +1811,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
 
     const cur = videoEl.currentTime;
     if (hlsDvrAnchorRef.current === null && Number.isFinite(cur) && cur > 0) {
-      hlsDvrAnchorRef.current = Math.max(seekStart, cur);
+      hlsDvrAnchorRef.current = isNativeDeltaHls ? seekStart : Math.max(seekStart, cur);
     }
 
     const effectiveMin = Math.max(seekStart, hlsDvrAnchorRef.current ?? seekStart);
@@ -1811,7 +1822,7 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
     const isBehindLive = durationSec > 3 && behindLiveSec > 20;
 
     return { effectiveMin, effectiveMax, durationSec, currentSec, isBehindLive };
-  }, [isDashShaka, video.isLive]);
+  }, [isDashShaka, isNativeDeltaHls, video.isLive]);
 
   const resolveHlsDvrFrameForOffset = useCallback(
     (offsetSec: number, currentSec?: number): string | null => {

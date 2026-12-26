@@ -129,6 +129,47 @@ export function isDynamicHlsFeedUrl(rawUrl?: string): boolean {
   return /^\/api\/edge-fetch\/(hls2)\/master\.m3u8(?:\?.*)?$/.test(rawUrl.trim());
 }
 
+export function extractXStreamTarget(
+  rawUrl?: string
+): { type: 'profile'; handle: string } | { type: 'broadcast'; broadcastId: string } | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host !== 'x.com' &&
+      host !== 'www.x.com' &&
+      host !== 'mobile.x.com' &&
+      host !== 'twitter.com' &&
+      host !== 'www.twitter.com' &&
+      host !== 'mobile.twitter.com'
+    ) {
+      return null;
+    }
+    const broadcastMatch = parsed.pathname.match(/^\/i\/broadcasts\/([A-Za-z0-9_-]+)/);
+    if (broadcastMatch?.[1]) {
+      return { type: 'broadcast', broadcastId: broadcastMatch[1] };
+    }
+    const profileMatch = parsed.pathname.match(/^\/([A-Za-z0-9_]{1,15})(?:\/.*)?$/);
+    if (
+      profileMatch?.[1] &&
+      !['i', 'home', 'explore', 'search', 'settings', 'intent', 'messages', 'notifications'].includes(
+        profileMatch[1].toLowerCase()
+      )
+    ) {
+      return { type: 'profile', handle: profileMatch[1] };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isXStreamUrl(rawUrl?: string): boolean {
+  return extractXStreamTarget(rawUrl) !== null;
+}
+
 const PROXY_COOLDOWN_MS = 60_000;
 const UNSUPPORTED_URL_TTL_MS = 10 * 60_000;
 const failedEdgeProxyAt = new Map<string, number>();
@@ -485,10 +526,11 @@ export async function requestServerStreamSession(params: {
   isLive?: boolean;
   resync?: boolean;
   signal?: AbortSignal;
-  onErrorStatus?: (status: number) => void;
+  onErrorStatus?: (status: number, message?: string) => void;
 }): Promise<ServerStreamSessionResponse | null> {
   const camId = extractEdgeCamIdFromUrl(params.url);
   const isDynamicHls = isDynamicHlsFeedUrl(params.url);
+  const isXStream = isXStreamUrl(params.url);
   if (isDynamicHls && !params.resync) {
     const cached = readCachedDirectHlsSession(params.url);
     if (cached) {
@@ -499,7 +541,8 @@ export async function requestServerStreamSession(params: {
     clearCachedDirectHlsSession(params.url);
   }
 
-  const isSameOriginNode = isDynamicHls ? true : await detectSameOriginNodeBackend();
+  const isSameOriginNode =
+    isDynamicHls || isXStream ? true : await detectSameOriginNodeBackend();
   const allCandidates = isDynamicHls
     ? ['']
     : getOrderedEdgeProxyCandidates(isSameOriginNode, {
@@ -511,14 +554,15 @@ export async function requestServerStreamSession(params: {
   if (finalCandidates.length === 0) return null;
 
   let reportedStatus: number | null = null;
-  const recordStatus = (status: number) => {
+  const recordStatus = (status: number, message?: string) => {
     if (
       reportedStatus === null ||
       (reportedStatus === 400 && status !== 400) ||
-      status === 404
+      status === 404 ||
+      status === 403
     ) {
       reportedStatus = status;
-      params.onErrorStatus?.(status);
+      params.onErrorStatus?.(status, message);
     }
   };
 
@@ -541,14 +585,25 @@ export async function requestServerStreamSession(params: {
             resync: Boolean(params.resync),
           }),
         },
-        6500,
+        8500,
         params.signal
       );
 
       const ct = (res.headers.get('content-type') || '').toLowerCase();
       if (!res.ok || !ct.includes('application/json')) {
         const status = res.status || 502;
-        recordStatus(status);
+        let errMsg: string | undefined;
+        if (ct.includes('application/json')) {
+          try {
+            const errBody = (await res.json()) as { error?: unknown };
+            if (typeof errBody?.error === 'string' && errBody.error.trim()) {
+              errMsg = errBody.error.trim();
+            }
+          } catch {
+            // Ignore malformed error body
+          }
+        }
+        recordStatus(status, errMsg);
         if (status === 400 && origin) {
           markProxyUrlUnsupported(origin, params.url);
         } else {

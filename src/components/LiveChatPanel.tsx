@@ -117,37 +117,37 @@ const LiveChatRow = memo(function LiveChatRow({
       : getAvatarTone(message.senderName);
 
   const surfaceClass = isHighlighted
-    ? 'bg-[#1D4ED8]/[0.11] dark:bg-sky-400/[0.15] border-[#1D4ED8]/50 dark:border-sky-400/55 ring-2 ring-[#1D4ED8]/30 dark:ring-sky-400/35 shadow-sm'
+    ? 'bg-[#1D4ED8]/[0.1] dark:bg-sky-400/[0.14] border-l-2 border-[#1D4ED8] dark:border-sky-400'
     : isMsgAdmin
-      ? 'bg-amber-500/[0.08] dark:bg-amber-400/[0.09] border-amber-600/20 dark:border-amber-400/25 hover:bg-amber-500/[0.11] dark:hover:bg-amber-400/[0.12]'
+      ? 'bg-amber-500/[0.055] dark:bg-amber-400/[0.07] border-l-2 border-amber-500/70 dark:border-amber-400/70 hover:bg-amber-500/[0.09] dark:hover:bg-amber-400/[0.11]'
       : isMsgMod
-        ? 'bg-[#1D4ED8]/[0.055] dark:bg-sky-400/[0.075] border-[#1D4ED8]/15 dark:border-sky-400/20 hover:bg-[#1D4ED8]/[0.08] dark:hover:bg-sky-400/[0.1]'
-        : 'bg-white/90 dark:bg-white/[0.04] border-[#161614]/[0.07] dark:border-white/[0.07] hover:bg-white dark:hover:bg-white/[0.065]';
+        ? 'bg-[#1D4ED8]/[0.04] dark:bg-sky-400/[0.055] border-l-2 border-[#1D4ED8]/60 dark:border-sky-400/60 hover:bg-[#1D4ED8]/[0.075] dark:hover:bg-sky-400/[0.09]'
+        : 'border-l-2 border-transparent hover:bg-[#161614]/[0.04] dark:hover:bg-white/[0.045]';
 
   return (
     <div
       ref={(el) => registerMessageRef(message.id, el)}
       data-message-id={message.id}
-      className={`group rounded-xl border px-2.5 py-2 md:px-3 md:py-2.5 transition-all duration-200 ${surfaceClass}`}
+      className={`group rounded-r-lg px-2 py-1.5 md:px-2.5 md:py-1.5 transition-colors duration-150 ${surfaceClass}`}
     >
-      <div className="flex items-start gap-2 md:gap-2.5">
+      <div className="flex items-start gap-2">
         <span
           aria-hidden="true"
-          className={`mt-0.5 w-6 h-6 md:w-7 md:h-7 rounded-full shrink-0 inline-flex items-center justify-center text-[10.5px] md:text-xs font-semibold select-none ${avatarClass}`}
+          className={`mt-0.5 w-5 h-5 md:w-6 md:h-6 rounded-full shrink-0 inline-flex items-center justify-center text-[10px] md:text-[11px] font-semibold select-none ${avatarClass}`}
         >
           {getInitial(message.senderName)}
         </span>
 
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex items-start justify-between gap-1.5">
-            <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0">
               <span
                 className={`truncate max-w-full text-[11.5px] md:text-[12.5px] font-semibold leading-snug ${
                   isMsgAdmin
                     ? 'text-amber-700 dark:text-amber-300'
                     : isMsgMod
                       ? 'text-[#1D4ED8] dark:text-sky-300'
-                      : 'text-[#161614] dark:text-[#F3F3EF]'
+                      : 'text-[#161614]/90 dark:text-[#F3F3EF]/95'
                 }`}
               >
                 {message.senderName}
@@ -163,22 +163,22 @@ const LiveChatRow = memo(function LiveChatRow({
                 </span>
               )}
               {!isMsgAdmin && !isMsgMod && isMsgTelegram && (
-                <span className="shrink-0 text-[10px] font-medium text-[#161614]/50 dark:text-white/45">
+                <span className="shrink-0 text-[10px] font-medium text-[#161614]/45 dark:text-white/40">
                   · TG
                 </span>
               )}
-              <span className="shrink-0 whitespace-nowrap text-[10px] text-[#161614]/45 dark:text-white/40 tabular-nums select-none">
+              <span className="shrink-0 whitespace-nowrap text-[10px] text-[#161614]/40 dark:text-white/35 tabular-nums select-none">
                 {formatChatTime(message.createdAt)}
               </span>
             </div>
 
-            <div className="shrink-0 flex items-center gap-0.5 -mr-1 -mt-0.5 opacity-100">
+            <div className="shrink-0 flex items-center gap-0.5 -mr-1 opacity-75 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity">
               <button
                 type="button"
                 onClick={() => onReply(message)}
                 title={`Reply to ${message.senderName}`}
                 aria-label={`Reply to ${message.senderName}`}
-                className="p-1 md:p-1.5 rounded-lg text-[#161614]/55 hover:text-[#161614] hover:bg-[#161614]/8 dark:text-white/55 dark:hover:text-white dark:hover:bg-white/10 cursor-pointer"
+                className="p-1 rounded-md text-[#161614]/55 hover:text-[#161614] hover:bg-[#161614]/8 dark:text-white/55 dark:hover:text-white dark:hover:bg-white/10 cursor-pointer"
               >
                 <CornerUpLeft className="w-3 h-3 md:w-3.5 md:h-3.5" />
               </button>
@@ -197,7 +197,7 @@ const LiveChatRow = memo(function LiveChatRow({
                       ? `Remove moderator ${message.senderName}`
                       : `Add moderator ${message.senderName}`
                   }
-                  className={`p-1 md:p-1.5 rounded-lg hover:bg-[#161614]/8 dark:hover:bg-white/10 cursor-pointer ${
+                  className={`p-1 rounded-md hover:bg-[#161614]/8 dark:hover:bg-white/10 cursor-pointer ${
                     isSenderMod
                       ? 'text-[#1D4ED8] dark:text-sky-300'
                       : 'text-[#161614]/55 hover:text-[#1D4ED8] dark:text-white/55 dark:hover:text-sky-300'
@@ -217,7 +217,7 @@ const LiveChatRow = memo(function LiveChatRow({
                   onClick={() => onDelete(message)}
                   title="Delete message"
                   aria-label="Delete message"
-                  className="p-1 md:p-1.5 rounded-lg text-[#161614]/60 hover:text-red-600 hover:bg-red-500/10 dark:text-white/60 dark:hover:text-red-400 dark:hover:bg-red-500/15 cursor-pointer"
+                  className="p-1 rounded-md text-[#161614]/60 hover:text-red-600 hover:bg-red-500/10 dark:text-white/60 dark:hover:text-red-400 dark:hover:bg-red-500/15 cursor-pointer"
                 >
                   <Trash2 className="w-3 h-3 md:w-3.5 md:h-3.5" />
                 </button>
@@ -231,19 +231,19 @@ const LiveChatRow = memo(function LiveChatRow({
               onClick={() => onJumpToMessage(message.replyTo!.messageId)}
               title="Jump to replied message"
               aria-label={`Jump to message from ${message.replyTo.senderName}`}
-              className="w-full text-left rounded-lg border border-[#161614]/10 dark:border-white/10 bg-[#161614]/[0.03] dark:bg-white/[0.045] hover:bg-[#1D4ED8]/[0.07] dark:hover:bg-sky-400/[0.1] hover:border-[#1D4ED8]/25 dark:hover:border-sky-400/30 px-2 py-1 md:px-2.5 md:py-1.5 transition-colors cursor-pointer"
+              className="w-full text-left border-l-2 border-[#1D4ED8]/45 dark:border-sky-400/45 pl-2 py-0.5 rounded-r hover:bg-[#1D4ED8]/[0.06] dark:hover:bg-sky-400/[0.08] transition-colors cursor-pointer"
             >
-              <div className="flex items-center gap-1 text-[10px] md:text-[10.5px] font-semibold text-[#1D4ED8] dark:text-sky-300">
+              <div className="flex items-center gap-1 text-[10px] font-semibold text-[#1D4ED8] dark:text-sky-300">
                 <CornerUpLeft className="w-2.5 h-2.5 shrink-0 opacity-80" />
                 <span className="truncate">Replying to {message.replyTo.senderName}</span>
               </div>
-              <p className="mt-0.5 text-[10.5px] md:text-[11.5px] leading-snug text-[#161614]/65 dark:text-white/60 line-clamp-1 break-words">
+              <p className="text-[10.5px] md:text-[11px] leading-snug text-[#161614]/60 dark:text-white/55 line-clamp-1 break-words">
                 {message.replyTo.text}
               </p>
             </button>
           )}
 
-          <p className="text-[12.5px] md:text-[13.5px] leading-[1.45] text-[#161614] dark:text-[#F3F3EF] break-words whitespace-pre-wrap">
+          <p className="text-[12.5px] md:text-[13px] leading-[1.42] text-[#161614] dark:text-[#F3F3EF]/90 break-words whitespace-pre-wrap">
             {message.text}
           </p>
         </div>
@@ -843,7 +843,7 @@ export function LiveChatPanel({
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className="h-full overflow-y-auto overscroll-contain px-2 py-2.5 md:px-3 md:py-3 space-y-2"
+          className="h-full overflow-y-auto overscroll-contain px-1.5 py-2 md:px-2 md:py-2.5 space-y-0.5"
         >
           {messages.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center px-4 text-[#161614]/50 dark:text-white/45 text-xs gap-1">

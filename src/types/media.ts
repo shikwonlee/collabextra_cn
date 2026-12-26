@@ -1,4 +1,4 @@
-export type AppView = 'welcome' | 'home' | 'video' | 'live' | 'watch';
+export type AppView = 'welcome' | 'live' | 'watch';
 
 export interface PlayerjsInstance {
   api: (command: string, value?: unknown, button?: string) => unknown;

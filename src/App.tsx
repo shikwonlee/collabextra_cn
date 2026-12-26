@@ -5,18 +5,11 @@
 
 import { Loader2, ShieldAlert, X } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
-import { HomeView } from './components/HomeView';
 import { LiveView } from './components/LiveView';
 import { NavigationShell } from './components/NavigationShell';
-import { VideoView } from './components/VideoView';
 import { WatchView } from './components/WatchView';
 import { WelcomePage } from './components/WelcomePage';
-import {
-  INITIAL_HOME_SLIDES,
-  INITIAL_IMAGES,
-  INITIAL_LIVE_STREAMS,
-  INITIAL_VIDEOS,
-} from './data/mediaCatalog';
+import { INITIAL_LIVE_STREAMS } from './data/mediaCatalog';
 import { AppView, VideoItem } from './types/media';
 import {
   exitDocumentFullscreen,
@@ -46,7 +39,7 @@ const ROUTE_STORAGE_KEY = 'collabextra_route_state';
 interface StoredRouteState {
   activeView: AppView;
   videoId?: string;
-  watchReturnView?: 'video' | 'live';
+  watchReturnView?: 'live';
 }
 
 function loadInitialTheme(): boolean {
@@ -74,12 +67,10 @@ function loadRouteStateFromStorage(): ValidatedRouteState | null {
     if (parsed.activeView === 'watch' && parsed.videoId) {
       const matchedVideo = findCatalogVideoById(parsed.videoId);
       if (matchedVideo) {
-        const returnView: 'video' | 'live' =
-          parsed.watchReturnView === 'live' || matchedVideo.isLive ? 'live' : 'video';
         return {
           activeView: 'watch',
           activeVideo: matchedVideo,
-          watchReturnView: returnView,
+          watchReturnView: 'live',
           hasInvalidParams: false,
         };
       }
@@ -92,7 +83,7 @@ function loadRouteStateFromStorage(): ValidatedRouteState | null {
       return {
         activeView: storedPage,
         activeVideo: null,
-        watchReturnView: storedPage === 'live' ? 'live' : 'video',
+        watchReturnView: 'live',
         hasInvalidParams: false,
       };
     }
@@ -127,7 +118,7 @@ function loadRouteStateFromUrl(useStorageFallback = false): ValidatedRouteState 
   return {
     activeView: 'welcome',
     activeVideo: null,
-    watchReturnView: 'video',
+    watchReturnView: 'live',
     hasInvalidParams: false,
   };
 }
@@ -145,7 +136,7 @@ function syncUrlState(
   view: AppView,
   options?: {
     videoId?: string;
-    returnView?: 'video' | 'live';
+    returnView?: 'live';
     startSeconds?: number;
     shareToken?: string;
     shareAuth?: string;
@@ -168,7 +159,7 @@ function syncUrlState(
       url.searchParams.set('s', options.shareToken);
       url.searchParams.set('auth', options.shareAuth);
     } else if (view === 'watch' && options?.videoId) {
-      url.searchParams.set('page', options.returnView ?? 'video');
+      url.searchParams.set('page', options.returnView ?? 'live');
       url.searchParams.set('id', options.videoId);
       if (typeof options.startSeconds === 'number' && options.startSeconds > 0) {
         url.searchParams.set('t', String(Math.floor(options.startSeconds)));
@@ -210,7 +201,7 @@ export default function App() {
   const [activeStartSeconds, setActiveStartSeconds] = useState<number | undefined>(
     initialBlockedOffline ? undefined : initialRoute.startSeconds
   );
-  const [watchReturnView, setWatchReturnView] = useState<'video' | 'live'>(
+  const [watchReturnView, setWatchReturnView] = useState<'live'>(
     initialRoute.watchReturnView
   );
   const [activeView, setActiveView] = useState<AppView>(
@@ -320,7 +311,7 @@ export default function App() {
             setShareErrorNotice(`${result.video.title} is currently offline.`);
             syncUrlState('live', { replace: true });
           } else {
-            const returnView: 'video' | 'live' = result.video.isLive ? 'live' : 'video';
+            const returnView: 'live' = 'live';
             setWatchReturnView(returnView);
             setActiveStartSeconds(result.startSeconds);
             setActiveShareThumbnailUrl(result.thumbnailUrl);
@@ -337,9 +328,9 @@ export default function App() {
           setActiveVideo(null);
           setActiveStartSeconds(undefined);
           setActiveShareThumbnailUrl(undefined);
-          setActiveView('home');
+          setActiveView('live');
           setShareErrorNotice('Share link is invalid or could not be verified.');
-          syncUrlState('home', { replace: true });
+          syncUrlState('live', { replace: true });
         }
 
         setIsResolvingShare(false);
@@ -430,14 +421,14 @@ export default function App() {
       setActiveStartSeconds(undefined);
       setActiveShareThumbnailUrl(undefined);
     }
-    if (view === 'video' || view === 'live') {
+    if (view === 'live') {
       setWatchReturnView(view);
     }
     setActiveView(view);
     window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
-  const handleSelectVideo = (video: VideoItem, sourceView: 'video' | 'live' = 'video') => {
+  const handleSelectVideo = (video: VideoItem, sourceView: 'live' = 'live') => {
     if (video.isOffline) {
       return;
     }
@@ -491,7 +482,10 @@ export default function App() {
       )}
 
       {activeView === 'welcome' ? (
-        <WelcomePage onNavigate={handleNavigate} />
+        <WelcomePage
+          onNavigate={handleNavigate}
+          isDark={isDark}
+        />
       ) : activeView === 'watch' && activeVideo ? (
         <WatchView
           video={activeVideo}
@@ -505,31 +499,10 @@ export default function App() {
           isDark={isDark}
           onToggleTheme={() => setIsDark((prev) => !prev)}
         >
-          {activeView === 'home' && (
-            <HomeView
-              slides={INITIAL_HOME_SLIDES}
-              videos={INITIAL_VIDEOS}
-              liveStreams={INITIAL_LIVE_STREAMS}
-              images={INITIAL_IMAGES}
-              onNavigate={handleNavigate}
-              onSelectVideo={(video) => handleSelectVideo(video, 'video')}
-              onSelectStream={(stream) => handleSelectVideo(stream, 'live')}
-            />
-          )}
-
-          {activeView === 'video' && (
-            <VideoView
-              videos={INITIAL_VIDEOS}
-              onSelectVideo={(video) => handleSelectVideo(video, 'video')}
-            />
-          )}
-
-          {activeView === 'live' && (
-            <LiveView
-              streams={INITIAL_LIVE_STREAMS}
-              onSelectStream={(stream) => handleSelectVideo(stream, 'live')}
-            />
-          )}
+          <LiveView
+            streams={INITIAL_LIVE_STREAMS}
+            onSelectStream={(stream) => handleSelectVideo(stream, 'live')}
+          />
         </NavigationShell>
       )}
     </>

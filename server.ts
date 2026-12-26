@@ -1944,7 +1944,7 @@ function injectSocialMetaTags(html: string, req: Request): string {
         startSeconds = rawT;
       }
     }
-  } else if (rawPage === 'home' || rawPage === 'video' || rawPage === 'live' || rawPage === 'welcome') {
+  } else if (rawPage === 'live' || rawPage === 'welcome') {
     page = rawPage;
   }
 
@@ -2762,6 +2762,381 @@ async function resolveDynamicHlsSource(
   return entry.refreshPromise;
 }
 
+const X_WEB_BEARER =
+  'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
+
+type XStreamTarget =
+  | { type: 'profile'; handle: string }
+  | { type: 'broadcast'; broadcastId: string };
+
+interface XStreamResolveResult {
+  ok: boolean;
+  status: number;
+  masterUrl?: string;
+  error?: string;
+}
+
+const xStreamResolveCache = new Map<
+  string,
+  { result: XStreamResolveResult; fetchedAtMs: number }
+>();
+
+function parseXStreamTarget(rawUrl: string): XStreamTarget | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host !== 'x.com' &&
+      host !== 'www.x.com' &&
+      host !== 'mobile.x.com' &&
+      host !== 'twitter.com' &&
+      host !== 'www.twitter.com' &&
+      host !== 'mobile.twitter.com'
+    ) {
+      return null;
+    }
+    const broadcastMatch = parsed.pathname.match(/^\/i\/broadcasts\/([A-Za-z0-9_-]+)/);
+    if (broadcastMatch?.[1]) {
+      return { type: 'broadcast', broadcastId: broadcastMatch[1] };
+    }
+    const profileMatch = parsed.pathname.match(/^\/([A-Za-z0-9_]{1,15})(?:\/.*)?$/);
+    if (
+      profileMatch?.[1] &&
+      !['i', 'home', 'explore', 'search', 'settings', 'intent', 'messages', 'notifications'].includes(
+        profileMatch[1].toLowerCase()
+      )
+    ) {
+      return { type: 'profile', handle: profileMatch[1] };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveXBroadcastHlsUrl(
+  candidateKey: string,
+  headers: Record<string, string>
+): Promise<string | null> {
+  const keysToTry = candidateKey.startsWith('28_')
+    ? [candidateKey, candidateKey.slice(3)]
+    : [`28_${candidateKey}`, candidateKey];
+
+  for (const key of keysToTry) {
+    try {
+      const statusRes = await fetch(
+        `https://api.x.com/1.1/live_video_stream/status/${encodeURIComponent(key)}`,
+        { method: 'GET', headers, signal: AbortSignal.timeout(7000) }
+      );
+      if (statusRes.ok) {
+        const data = (await statusRes.json()) as {
+          source?: { location?: unknown; noRedirectPlaybackUrl?: unknown; status?: unknown };
+        };
+        const loc =
+          typeof data?.source?.noRedirectPlaybackUrl === 'string' && data.source.noRedirectPlaybackUrl.includes('.m3u8')
+            ? data.source.noRedirectPlaybackUrl
+            : typeof data?.source?.location === 'string' && data.source.location.includes('.m3u8')
+              ? data.source.location
+              : '';
+        if (loc && data?.source?.status !== 'ENDED') {
+          return loc;
+        }
+      }
+    } catch {
+      // Try next endpoint
+    }
+  }
+
+  const rawBroadcastId = candidateKey.startsWith('28_') ? candidateKey.slice(3) : candidateKey;
+  if (rawBroadcastId) {
+    try {
+      const pRes = await fetch(
+        `https://proxsee.pscp.tv/api/v2/accessVideoPublic?broadcast_id=${encodeURIComponent(rawBroadcastId)}`,
+        { method: 'GET', headers: { 'User-Agent': DEFAULT_EDGE_UA }, signal: AbortSignal.timeout(7000) }
+      );
+      if (pRes.ok) {
+        const pData = (await pRes.json()) as {
+          hls_url?: unknown;
+          dynamic_hls_url?: unknown;
+          replay_url?: unknown;
+          broadcast?: { state?: unknown };
+        };
+        const pUrl =
+          typeof pData.dynamic_hls_url === 'string'
+            ? pData.dynamic_hls_url
+            : typeof pData.hls_url === 'string'
+              ? pData.hls_url
+              : '';
+        if (pUrl && pData?.broadcast?.state !== 'ENDED') {
+          return pUrl;
+        }
+      }
+    } catch {
+      // Ignore Periscope public lookup errors
+    }
+  }
+  return null;
+}
+
+async function resolveXLiveStreamSource(
+  rawUrl: string,
+  forceRefresh = false
+): Promise<XStreamResolveResult> {
+  const target = parseXStreamTarget(rawUrl);
+  if (!target) {
+    return { ok: false, status: 400, error: 'Invalid X stream URL' };
+  }
+
+  const cacheKey = target.type === 'profile' ? `p:${target.handle.toLowerCase()}` : `b:${target.broadcastId}`;
+  const now = Date.now();
+  const cached = xStreamResolveCache.get(cacheKey);
+  if (!forceRefresh && cached) {
+    const ttl = cached.result.ok ? 45_000 : 10_000;
+    if (now - cached.fetchedAtMs < ttl) {
+      return cached.result;
+    }
+  }
+
+  const authToken = (process.env.X_AUTH_TOKEN || '').trim();
+  const ct0 = (process.env.X_CT0 || '').trim();
+  const hasAuthCookies = Boolean(authToken && ct0);
+
+  const apiHeaders: Record<string, string> = {
+    Authorization: X_WEB_BEARER,
+    'User-Agent': DEFAULT_EDGE_UA,
+  };
+
+  if (hasAuthCookies) {
+    apiHeaders.Cookie = `auth_token=${authToken}; ct0=${ct0}`;
+    apiHeaders['x-csrf-token'] = ct0;
+    apiHeaders['x-twitter-auth-type'] = 'OAuth2Session';
+  } else {
+    try {
+      const gRes = await fetch('https://api.x.com/1.1/guest/activate.json', {
+        method: 'POST',
+        headers: apiHeaders,
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!gRes.ok) {
+        const failRes: XStreamResolveResult = {
+          ok: false,
+          status: 502,
+          error: 'Unable to initialize X guest session.',
+        };
+        xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
+        return failRes;
+      }
+      const gData = (await gRes.json()) as { guest_token?: unknown };
+      if (typeof gData.guest_token !== 'string' || !gData.guest_token) {
+        const failRes: XStreamResolveResult = {
+          ok: false,
+          status: 502,
+          error: 'X guest token unavailable.',
+        };
+        xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
+        return failRes;
+      }
+      apiHeaders['x-guest-token'] = gData.guest_token;
+    } catch {
+      const failRes: XStreamResolveResult = {
+        ok: false,
+        status: 502,
+        error: 'Unable to reach X API.',
+      };
+      xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
+      return failRes;
+    }
+  }
+
+  if (target.type === 'broadcast') {
+    const resolved = await resolveXBroadcastHlsUrl(target.broadcastId, apiHeaders);
+    const result: XStreamResolveResult = resolved
+      ? { ok: true, status: 200, masterUrl: resolved }
+      : { ok: false, status: 404, error: 'X broadcast is offline or unavailable.' };
+    xStreamResolveCache.set(cacheKey, { result, fetchedAtMs: Date.now() });
+    return result;
+  }
+
+  try {
+    const userVars = encodeURIComponent(
+      JSON.stringify({ screen_name: target.handle, withSafetyModeUserFields: true })
+    );
+    const userFeats = encodeURIComponent(
+      JSON.stringify({
+        hidden_profile_subscriptions_enabled: true,
+        rweb_tipjar_consumption_enabled: true,
+        responsive_web_graphql_exclude_directive_enabled: true,
+        verified_phone_label_enabled: false,
+        subscriptions_verification_info_is_identity_verified_enabled: true,
+        subscriptions_verification_info_verified_default_enabled: true,
+        highlights_tweets_tab_ui_enabled: true,
+        responsive_web_twitter_article_notes_tab_enabled: true,
+        subscriptions_feature_can_gift_premium: true,
+        creator_subscriptions_tweet_preview_api_enabled: true,
+        responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+        responsive_web_graphql_timeline_navigation_enabled: true,
+      })
+    );
+    const uRes = await fetch(
+      `https://api.x.com/graphql/Yka-W8dz7RaEuQNkroPkYw/UserByScreenName?variables=${userVars}&features=${userFeats}`,
+      { method: 'GET', headers: apiHeaders, signal: AbortSignal.timeout(7000) }
+    );
+    if (!uRes.ok) {
+      const failRes: XStreamResolveResult = {
+        ok: false,
+        status: uRes.status === 404 ? 404 : 502,
+        error: `Unable to look up @${target.handle} on X.`,
+      };
+      xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
+      return failRes;
+    }
+
+    const uJson = (await uRes.json()) as {
+      data?: {
+        user?: {
+          result?: {
+            rest_id?: unknown;
+            legacy?: { protected?: unknown };
+          };
+        };
+      };
+    };
+    const userResult = uJson?.data?.user?.result;
+    const restId = typeof userResult?.rest_id === 'string' ? userResult.rest_id : '';
+    const isProtected = Boolean(userResult?.legacy?.protected);
+    if (!restId) {
+      const failRes: XStreamResolveResult = {
+        ok: false,
+        status: 404,
+        error: `X account @${target.handle} was not found.`,
+      };
+      xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
+      return failRes;
+    }
+    if (isProtected && !hasAuthCookies) {
+      const failRes: XStreamResolveResult = {
+        ok: false,
+        status: 403,
+        error: `Private X account (@${target.handle}): private streams cannot be fetched publicly without follower session credentials (X_AUTH_TOKEN & X_CT0).`,
+      };
+      xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
+      return failRes;
+    }
+
+    const tweetVars = encodeURIComponent(
+      JSON.stringify({
+        userId: restId,
+        count: 20,
+        includePromotedContent: false,
+        withQuickPromoteEligibilityTweetFields: true,
+        withVoice: true,
+        withV2Timeline: true,
+      })
+    );
+    const tweetFeats = encodeURIComponent(
+      JSON.stringify({
+        rweb_tipjar_consumption_enabled: true,
+        responsive_web_graphql_exclude_directive_enabled: true,
+        verified_phone_label_enabled: false,
+        creator_subscriptions_tweet_preview_api_enabled: true,
+        responsive_web_graphql_timeline_navigation_enabled: true,
+        responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+        c9s_tweet_anatomy_moderator_badge_enabled: true,
+        tweetypie_unmention_optimization_enabled: true,
+        responsive_web_edit_tweet_api_enabled: true,
+        graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
+        view_counts_everywhere_api_enabled: true,
+        longform_notetweets_consumption_enabled: true,
+        responsive_web_twitter_article_notes_tab_enabled: true,
+        tweet_awards_web_tipping_enabled: false,
+        freedom_of_speech_not_reach_fetch_enabled: true,
+        standardized_nudges_misinfo: true,
+        tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled: true,
+        rweb_video_timestamps_enabled: true,
+        longform_notetweets_rich_text_read_enabled: true,
+        longform_notetweets_inline_media_enabled: true,
+        responsive_web_enhance_cards_enabled: false,
+        articles_preview_enabled: true,
+      })
+    );
+    const tRes = await fetch(
+      `https://api.x.com/graphql/V7H0Ap3_Hh2FyS75OCDO3Q/UserTweets?variables=${tweetVars}&features=${tweetFeats}`,
+      { method: 'GET', headers: apiHeaders, signal: AbortSignal.timeout(8000) }
+    );
+
+    if (!tRes.ok) {
+      const failRes: XStreamResolveResult = {
+        ok: false,
+        status: tRes.status === 401 || tRes.status === 403 ? 403 : 502,
+        error:
+          tRes.status === 401 || tRes.status === 403
+            ? `X restricted access to @${target.handle}'s timeline.`
+            : `Failed to fetch @${target.handle}'s timeline from X.`,
+      };
+      xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
+      return failRes;
+    }
+
+    const timelineText = await tRes.text();
+    const directM3u8Match = timelineText.match(
+      /https?:\\?\/\\?\/[^\s"\\]*(?:pscp\.tv|video\.twimg\.com)[^\s"\\]*\.m3u8(?:\?[^\s"\\]*)?/i
+    );
+    if (directM3u8Match?.[0]) {
+      const resolvedUrl = directM3u8Match[0].replace(/\\\//g, '/');
+      const okRes: XStreamResolveResult = { ok: true, status: 200, masterUrl: resolvedUrl };
+      xStreamResolveCache.set(cacheKey, { result: okRes, fetchedAtMs: Date.now() });
+      return okRes;
+    }
+
+    const candidateIds: string[] = [];
+    const seenIds = new Set<string>();
+    const addCandidate = (id: string) => {
+      if (id && !seenIds.has(id)) {
+        seenIds.add(id);
+        candidateIds.push(id);
+      }
+    };
+
+    for (const m of timelineText.matchAll(/"media_key":"(28_[A-Za-z0-9_-]+)"/g)) {
+      addCandidate(m[1]);
+    }
+    for (const m of timelineText.matchAll(/"broadcast_id":"([A-Za-z0-9_-]+)"/g)) {
+      addCandidate(m[1]);
+    }
+    for (const m of timelineText.matchAll(/(?:x\.com\/i\/broadcasts|pscp\.tv\/w)\/([A-Za-z0-9_-]+)/g)) {
+      addCandidate(m[1]);
+    }
+
+    for (const candidate of candidateIds.slice(0, 4)) {
+      const hlsUrl = await resolveXBroadcastHlsUrl(candidate, apiHeaders);
+      if (hlsUrl) {
+        const okRes: XStreamResolveResult = { ok: true, status: 200, masterUrl: hlsUrl };
+        xStreamResolveCache.set(cacheKey, { result: okRes, fetchedAtMs: Date.now() });
+        return okRes;
+      }
+    }
+
+    const offlineRes: XStreamResolveResult = {
+      ok: false,
+      status: 404,
+      error: hasAuthCookies
+        ? `No active live stream found on @${target.handle}.`
+        : `No active public live stream found on @${target.handle} (X limits unauthenticated guest timelines; configure X_AUTH_TOKEN & X_CT0 for live/private follower feeds).`,
+    };
+    xStreamResolveCache.set(cacheKey, { result: offlineRes, fetchedAtMs: Date.now() });
+    return offlineRes;
+  } catch {
+    const errRes: XStreamResolveResult = {
+      ok: false,
+      status: 502,
+      error: `Failed to resolve live stream from @${target.handle}.`,
+    };
+    xStreamResolveCache.set(cacheKey, { result: errRes, fetchedAtMs: Date.now() });
+    return errRes;
+  }
+}
+
 interface ServerChildPlaylist {
   realUrl: string;
   exp: number;
@@ -3004,6 +3379,65 @@ function isHlsPlaylistUri(url: string): boolean {
   return clean.endsWith('.m3u8');
 }
 
+function isOriginRestrictedHlsHost(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const h = parsed.hostname.toLowerCase();
+    return h === 'pscp.tv' || h.endsWith('.pscp.tv');
+  } catch {
+    return false;
+  }
+}
+
+function isXLiveVideoKeyUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const h = parsed.hostname.toLowerCase();
+    const isXHost =
+      h === 'x.com' ||
+      h === 'www.x.com' ||
+      h === 'twitter.com' ||
+      h === 'www.twitter.com' ||
+      h === 'api.x.com' ||
+      h === 'api.twitter.com';
+    return (
+      isXHost &&
+      (parsed.pathname.startsWith('/i/live_video_stream/key') ||
+        parsed.pathname.startsWith('/1.1/live_video_stream/key'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function buildXLiveKeyHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    'User-Agent': DEFAULT_EDGE_UA,
+    Origin: 'https://x.com',
+    Referer: 'https://x.com/',
+  };
+  const authToken = (process.env.X_AUTH_TOKEN || '').trim();
+  const ct0 = (process.env.X_CT0 || '').trim();
+  if (authToken && ct0) {
+    headers.authorization = X_WEB_BEARER;
+    headers['x-csrf-token'] = ct0;
+    headers['x-twitter-auth-type'] = 'OAuth2Session';
+    headers['x-twitter-active-user'] = 'yes';
+    headers.cookie = `auth_token=${authToken}; ct0=${ct0}`;
+  }
+  return headers;
+}
+
+function mintServerHlsSegmentUrl(session: ServerStreamSession, realUrl: string): string {
+  const encodedU = Buffer.from(realUrl, 'utf8').toString('base64url');
+  const bucketedExp = Math.ceil((Date.now() + 6 * 3600_000) / 600_000) * 600_000;
+  const segExp = Math.max(session.exp, bucketedExp);
+  const sig = signServerStreamToken(session.sid, 'hls', `seg|${encodedU}`, segExp);
+  return `/api/s/hls/${session.sid}/seg?u=${encodeURIComponent(encodedU)}&exp=${segExp}&sig=${sig}`;
+}
+
 function mintServerChildPlaylistUrl(
   session: ServerStreamSession,
   realUrl: string,
@@ -3038,6 +3472,8 @@ function rewriteServerHlsManifest(
   options?: { stripEndList?: boolean }
 ): string {
   const stripEndList = Boolean(options?.stripEndList);
+  const shouldProxyMediaSegments =
+    isOriginRestrictedHlsHost(basePlaylistUrl) || isOriginRestrictedHlsHost(session.originalUrl);
   const lines = manifestText.split(/\r?\n/);
   const output: string[] = [];
   const usedVariantKeys = new Set<string>();
@@ -3092,6 +3528,9 @@ function rewriteServerHlsManifest(
               : undefined;
             return `URI="${mintServerChildPlaylistUrl(session, abs, mediaKey)}"`;
           }
+          if ((shouldProxyMediaSegments || isXLiveVideoKeyUrl(abs)) && isAllowedUpstreamStreamUrl(abs)) {
+            return `URI="${mintServerHlsSegmentUrl(session, abs)}"`;
+          }
           return `URI="${abs}"`;
         });
         output.push(rewrittenTag);
@@ -3111,6 +3550,8 @@ function rewriteServerHlsManifest(
 
     if (shouldVirtualizePlaylist && isAllowedUpstreamStreamUrl(absUrl)) {
       output.push(mintServerChildPlaylistUrl(session, absUrl, variantKey));
+    } else if (shouldProxyMediaSegments && isAllowedUpstreamStreamUrl(absUrl)) {
+      output.push(mintServerHlsSegmentUrl(session, absUrl));
     } else {
       output.push(absUrl);
     }
@@ -3351,11 +3792,67 @@ async function startServer(): Promise<void> {
 
     const edgeMatch = rawUrl.match(/^\/api\/edge-fetch\/(1|2|3)\/manifest\.mpd(?:\?.*)?$/);
     const hlsSourceMatch = rawUrl.match(/^\/api\/edge-fetch\/(hls2)\/master\.m3u8(?:\?.*)?$/);
+    const xTarget = parseXStreamTarget(rawUrl);
     const camId = edgeMatch ? (edgeMatch[1] as '1' | '2' | '3') : undefined;
     const hlsSourceKey = hlsSourceMatch ? hlsSourceMatch[1] : undefined;
     if (camId && resync) {
       LIVE_SPECS[camId].needsResync = true;
       LIVE_SPECS[camId].verifiedAtMs = 0;
+    }
+
+    let resolvedOriginalUrl = rawUrl;
+    if (xTarget) {
+      const xResolved = await resolveXLiveStreamSource(rawUrl, resync);
+      if (!xResolved.ok || !xResolved.masterUrl) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(xResolved.status || 404).json({
+          error: xResolved.error || 'Live stream is currently offline or private',
+        });
+        return;
+      }
+      resolvedOriginalUrl = xResolved.masterUrl;
+    }
+
+    if (requestedKind === 'hls' && isOriginRestrictedHlsHost(resolvedOriginalUrl)) {
+      try {
+        const probeRes = await fetch(resolvedOriginalUrl, {
+          method: 'GET',
+          headers: { 'User-Agent': DEFAULT_EDGE_UA },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!probeRes.ok) {
+          res.setHeader('Cache-Control', 'no-store');
+          res.status(probeRes.status === 401 || probeRes.status === 403 ? 403 : 404).json({
+            error:
+              probeRes.status === 401 || probeRes.status === 403
+                ? 'Stream access was denied by upstream host.'
+                : 'Live stream is currently offline or expired.',
+          });
+          return;
+        }
+        const probeText = await probeRes.text();
+        const keyMatch = probeText.match(/#EXT-X-KEY:[^\n]*URI="([^"]+)"/i);
+        if (keyMatch?.[1]) {
+          const keyUrl = resolveUpstreamUri(keyMatch[1], probeRes.url || resolvedOriginalUrl);
+          if (isXLiveVideoKeyUrl(keyUrl)) {
+            const keyRes = await fetch(keyUrl, {
+              method: 'GET',
+              headers: buildXLiveKeyHeaders(),
+              signal: AbortSignal.timeout(8000),
+            });
+            if (keyRes.status === 401 || keyRes.status === 403) {
+              res.setHeader('Cache-Control', 'no-store');
+              res.status(403).json({
+                error:
+                  'This private stream is AES-128 encrypted and X denied key access (403). Configure X_AUTH_TOKEN and X_CT0 from an authorized follower account on the server to decrypt it.',
+              });
+              return;
+            }
+          }
+        }
+      } catch {
+        // Let normal playlist fetch handle transient upstream timeouts
+      }
     }
 
     const sid = camId
@@ -3371,7 +3868,7 @@ async function startServer(): Promise<void> {
     serverStreamSessions.set(sid, {
       sid,
       kind: requestedKind,
-      originalUrl: rawUrl,
+      originalUrl: resolvedOriginalUrl,
       camId,
       hlsSourceKey,
       isLive: isLive || requestedKind === 'dash',
@@ -3636,7 +4133,33 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const upstreamRes = await fetch(session.originalUrl, {
+      let upstreamMasterUrl = session.originalUrl;
+      try {
+        const masterUrlObj = new URL(session.originalUrl);
+        const hlsSkip = typeof req.query._HLS_skip === 'string' ? req.query._HLS_skip.trim() : '';
+        const hlsMsn = typeof req.query._HLS_msn === 'string' ? req.query._HLS_msn.trim() : '';
+        const hlsPart = typeof req.query._HLS_part === 'string' ? req.query._HLS_part.trim() : '';
+        if (hlsSkip && /^(?:YES|NO|v2)$/i.test(hlsSkip)) {
+          masterUrlObj.searchParams.set('_HLS_skip', hlsSkip);
+        } else {
+          masterUrlObj.searchParams.delete('_HLS_skip');
+        }
+        if (hlsMsn && /^\d+$/.test(hlsMsn)) {
+          masterUrlObj.searchParams.set('_HLS_msn', hlsMsn);
+        } else {
+          masterUrlObj.searchParams.delete('_HLS_msn');
+        }
+        if (hlsPart && /^\d+$/.test(hlsPart)) {
+          masterUrlObj.searchParams.set('_HLS_part', hlsPart);
+        } else {
+          masterUrlObj.searchParams.delete('_HLS_part');
+        }
+        upstreamMasterUrl = masterUrlObj.toString();
+      } catch {
+        upstreamMasterUrl = session.originalUrl;
+      }
+
+      const upstreamRes = await fetch(upstreamMasterUrl, {
         method: 'GET',
         headers: { 'User-Agent': DEFAULT_EDGE_UA },
         signal: AbortSignal.timeout(10000),
@@ -3648,7 +4171,7 @@ async function startServer(): Promise<void> {
       const rawText = await upstreamRes.text();
       const rewritten = rewriteServerHlsManifest(
         rawText,
-        upstreamRes.url || session.originalUrl,
+        upstreamRes.url || upstreamMasterUrl,
         session
       );
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
@@ -3722,6 +4245,27 @@ async function startServer(): Promise<void> {
         }
       }
 
+      const upstreamChildUrlObj = new URL(targetUrl);
+      const hlsSkip = typeof req.query._HLS_skip === 'string' ? req.query._HLS_skip.trim() : '';
+      const hlsMsn = typeof req.query._HLS_msn === 'string' ? req.query._HLS_msn.trim() : '';
+      const hlsPart = typeof req.query._HLS_part === 'string' ? req.query._HLS_part.trim() : '';
+      if (hlsSkip && /^(?:YES|NO|v2)$/i.test(hlsSkip)) {
+        upstreamChildUrlObj.searchParams.set('_HLS_skip', hlsSkip);
+      } else {
+        upstreamChildUrlObj.searchParams.delete('_HLS_skip');
+      }
+      if (hlsMsn && /^\d+$/.test(hlsMsn)) {
+        upstreamChildUrlObj.searchParams.set('_HLS_msn', hlsMsn);
+      } else {
+        upstreamChildUrlObj.searchParams.delete('_HLS_msn');
+      }
+      if (hlsPart && /^\d+$/.test(hlsPart)) {
+        upstreamChildUrlObj.searchParams.set('_HLS_part', hlsPart);
+      } else {
+        upstreamChildUrlObj.searchParams.delete('_HLS_part');
+      }
+      targetUrl = upstreamChildUrlObj.toString();
+
       const isEventUrl = targetUrl.includes('stream.kick.com');
       const kickOrigin = isEventUrl ? 'https://kick.com' : 'https://player.kick.com';
       const fetchHeaders: Record<string, string> = isDynamic
@@ -3788,6 +4332,92 @@ async function startServer(): Promise<void> {
       res.status(200).send(rewritten);
     } catch {
       res.status(502).json({ error: 'Upstream playlist error' });
+    }
+  });
+
+  app.get('/api/s/hls/:sid/seg', async (req: Request, res: Response) => {
+    if (!assertInternalPlayerRequest(req, true, true)) {
+      res.status(403).json({ error: 'Direct link access is disabled' });
+      return;
+    }
+
+    const sid = String(req.params.sid || '');
+    const encodedU = typeof req.query.u === 'string' ? req.query.u.trim() : '';
+    const exp = Number(req.query.exp || '0');
+    const sig = typeof req.query.sig === 'string' ? req.query.sig.trim() : '';
+    const now = Date.now();
+
+    if (!sid || !encodedU || !sig || !Number.isFinite(exp)) {
+      res.status(400).json({ error: 'Invalid segment request' });
+      return;
+    }
+
+    const expectedSig = signServerStreamToken(sid, 'hls', `seg|${encodedU}`, exp);
+    if (!constantTimeTokenEqual(sig, expectedSig)) {
+      res.status(403).json({ error: 'Invalid segment signature' });
+      return;
+    }
+
+    const session = serverStreamSessions.get(sid);
+    if (now > exp && (!session || session.kind !== 'hls' || !session.isLive)) {
+      res.setHeader('X-Stream-Reauth', '1');
+      res.status(403).json({ error: 'Segment link expired' });
+      return;
+    }
+
+    let realUrl = '';
+    try {
+      realUrl = Buffer.from(encodedU, 'base64url').toString('utf8');
+    } catch {
+      res.status(400).json({ error: 'Invalid segment reference' });
+      return;
+    }
+
+    const isXKey = isXLiveVideoKeyUrl(realUrl);
+    if (!isAllowedUpstreamStreamUrl(realUrl) || (!isOriginRestrictedHlsHost(realUrl) && !isXKey)) {
+      res.status(403).json({ error: 'Forbidden upstream segment' });
+      return;
+    }
+
+    if (session && session.kind === 'hls') {
+      session.lastActivityAt = now;
+      session.exp = now + STREAM_SESSION_TTL_MS;
+    }
+
+    try {
+      const fetchHeaders: Record<string, string> = isXKey
+        ? buildXLiveKeyHeaders()
+        : { 'User-Agent': DEFAULT_EDGE_UA };
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+      if (rangeHeader) {
+        fetchHeaders.Range = rangeHeader;
+      }
+
+      const upstreamRes = await fetch(realUrl, {
+        method: 'GET',
+        headers: fetchHeaders,
+        signal: AbortSignal.timeout(15000),
+      });
+
+      if (!upstreamRes.ok && upstreamRes.status !== 206) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(upstreamRes.status || 502).end();
+        return;
+      }
+
+      const contentType = upstreamRes.headers.get('content-type');
+      const contentRange = upstreamRes.headers.get('content-range');
+      const acceptRanges = upstreamRes.headers.get('accept-ranges');
+      const cacheControl = upstreamRes.headers.get('cache-control');
+      res.setHeader('Content-Type', contentType || 'video/mp2t');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+      res.setHeader('Cache-Control', cacheControl || 'public, max-age=300');
+
+      const buf = Buffer.from(await upstreamRes.arrayBuffer());
+      res.status(upstreamRes.status).send(buf);
+    } catch {
+      res.status(502).json({ error: 'Upstream segment error' });
     }
   });
 

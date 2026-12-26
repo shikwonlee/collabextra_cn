@@ -86,23 +86,6 @@ function MoonSolidIcon({ className = 'w-5 h-5' }: { className?: string }) {
   );
 }
 
-function HomeSolidIcon({ className = 'w-5 h-5' }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
-      <path d="M11.47 3.841a.75.75 0 0 1 1.06 0l8.69 8.69a.75.75 0 1 0 1.06-1.061l-8.689-8.69a2.25 2.25 0 0 0-3.182 0l-8.69 8.69a.75.75 0 1 0 1.061 1.06l8.69-8.689Z" />
-      <path d="m12 5.432 8.159 8.159c.03.03.06.058.091.086v6.198c0 1.035-.84 1.875-1.875 1.875H15a.75.75 0 0 1-.75-.75v-4.5a.75.75 0 0 0-.75-.75h-3a.75.75 0 0 0-.75.75V21a.75.75 0 0 1-.75.75H5.625a1.875 1.875 0 0 1-1.875-1.875v-6.198a2.29 2.29 0 0 0 .091-.086L12 5.432Z" />
-    </svg>
-  );
-}
-
-function VideoSolidIcon({ className = 'w-5 h-5' }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
-      <path d="M4.5 4.5a3 3 0 0 0-3 3v9a3 3 0 0 0 3 3h8.25a3 3 0 0 0 3-3v-9a3 3 0 0 0-3-3H4.5ZM19.94 18.75l-2.69-2.69V7.94l2.69-2.69c.944-.945 2.56-.276 2.56 1.06v11.38c0 1.336-1.616 2.005-2.56 1.06Z" />
-    </svg>
-  );
-}
-
 function LiveSolidIcon({ className = 'w-5 h-5' }: { className?: string }) {
   return (
     <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
@@ -114,10 +97,8 @@ function LiveSolidIcon({ className = 'w-5 h-5' }: { className?: string }) {
 const NAV_ITEMS: Array<{
   id: Exclude<AppView, 'welcome' | 'watch'>;
   label: string;
-  Icon: typeof HomeSolidIcon;
+  Icon: typeof LiveSolidIcon;
 }> = [
-  { id: 'home', label: 'Home', Icon: HomeSolidIcon },
-  { id: 'video', label: 'Video', Icon: VideoSolidIcon },
   { id: 'live', label: 'Live', Icon: LiveSolidIcon },
 ];
 
@@ -151,8 +132,8 @@ export function NavigationShell({
         >
           <button
             type="button"
-            onClick={() => onNavigate('home')}
-            aria-label="CollabEXTRA Home"
+            onClick={() => onNavigate('live')}
+            aria-label="CollabEXTRA Live"
             className={`w-full flex items-center min-h-[52px] rounded-xl hover:bg-[#F7F7F5] dark:hover:bg-[#242421] transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D4ED8] ${
               isHovered ? 'justify-start px-2' : 'justify-center px-0'
             }`}
@@ -165,7 +146,7 @@ export function NavigationShell({
           </button>
         </div>
 
-        {/* Navigation Buttons: Home, Video, Live */}
+        {/* Navigation Buttons: Live */}
         <nav className="flex-1 px-3 py-5 flex flex-col gap-1.5" aria-label="Main sections">
           {NAV_ITEMS.map(({ id, label, Icon }) => {
             const isActive = activeView === id;
@@ -223,8 +204,8 @@ export function NavigationShell({
       <header className="md:hidden sticky top-0 z-30 h-14 bg-white dark:bg-[#1A1A18] border-b border-[#E4E4DF] dark:border-[#2C2C28] px-4 flex items-center justify-between">
         <button
           type="button"
-          onClick={() => onNavigate('home')}
-          aria-label="CollabEXTRA Home"
+          onClick={() => onNavigate('live')}
+          aria-label="CollabEXTRA Live"
           className="flex items-center min-h-[44px] shrink-0 cursor-pointer"
         >
           <BrandLogoImage isDark={isDark} />
@@ -269,7 +250,7 @@ export function NavigationShell({
           aria-hidden="true"
           className="w-9 h-1 rounded-full bg-[#E4E4DF] dark:bg-[#2C2C28] mx-auto mb-1.5"
         />
-        <div className="grid grid-cols-3 h-[50px] items-center gap-1.5">
+        <div className="grid grid-cols-1 h-[50px] items-center gap-1.5">
           {NAV_ITEMS.map(({ id, label, Icon }) => {
             const isActive = activeView === id;
             return (

@@ -1228,10 +1228,10 @@ function startRtdbViewerFallbacks(dbUrl: string): void {
         // Recover counts on Live/Home view when the last watcher disconnected via tab close
         const target = staleNonZeroStreams[0];
         void maybeRefreshSummary(target, 1000 + Math.floor(Math.random() * 5000));
-      } else if (!didBootstrapV2Summary && (!raw || !raw['live-pbb-extra'])) {
+      } else if (!didBootstrapV2Summary && (!raw || !raw['live-pbb-extra-2'])) {
         // Bootstrap v2 summary once from active legacy viewers on initial rollout
         didBootstrapV2Summary = true;
-        void maybeRefreshSummary('live-pbb-extra', 300 + Math.floor(Math.random() * 1500));
+        void maybeRefreshSummary('live-pbb-extra-2', 300 + Math.floor(Math.random() * 1500));
       }
     } catch {
       consecutiveFailures += 1;

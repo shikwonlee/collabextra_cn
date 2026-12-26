@@ -12,8 +12,6 @@ import {
 
 const VALID_PAGE_VALUES = new Set<Exclude<AppView, 'watch'>>([
   'welcome',
-  'home',
-  'video',
   'live',
 ]);
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -25,7 +23,7 @@ const FALLBACK_SHARE_PEPPER = 'cx-share-fallback-v1-9c4f2b8a';
 export interface ValidatedRouteState {
   activeView: AppView;
   activeVideo: VideoItem | null;
-  watchReturnView: 'video' | 'live';
+  watchReturnView: 'live';
   startSeconds?: number;
   shareToken?: string;
   shareAuth?: string;
@@ -36,8 +34,8 @@ export interface ValidatedRouteState {
 export function findCatalogVideoById(idParam: string | null | undefined): VideoItem | null {
   if (!idParam || !VALID_ID_RE.test(idParam)) return null;
   return (
-    INITIAL_VIDEOS.find((v) => v.id === idParam) ??
     INITIAL_LIVE_STREAMS.find((s) => s.id === idParam) ??
+    INITIAL_VIDEOS.find((v) => v.id === idParam) ??
     null
   );
 }
@@ -102,7 +100,7 @@ export function parseAndValidateRouteParams(search: string): ValidatedRouteState
       return {
         activeView: 'welcome',
         activeVideo: null,
-        watchReturnView: 'video',
+        watchReturnView: 'live',
         shareToken: trimmedToken,
         shareAuth: trimmedAuth,
         pendingShareAuth: { s: trimmedToken, auth: trimmedAuth },
@@ -123,8 +121,8 @@ export function parseAndValidateRouteParams(search: string): ValidatedRouteState
   }
 
   if (matchedVideo) {
-    const authoritativeReturnView: 'video' | 'live' = matchedVideo.isLive ? 'live' : 'video';
-    if (rawPage !== null && pageParam !== authoritativeReturnView) {
+    const authoritativeReturnView: 'live' = 'live';
+    if (rawPage !== null && pageParam !== 'live') {
       hasInvalidParams = true;
     }
 
@@ -150,7 +148,7 @@ export function parseAndValidateRouteParams(search: string): ValidatedRouteState
     return {
       activeView: pageParam,
       activeVideo: null,
-      watchReturnView: pageParam === 'live' ? 'live' : 'video',
+      watchReturnView: 'live',
       hasInvalidParams,
     };
   }
@@ -158,7 +156,7 @@ export function parseAndValidateRouteParams(search: string): ValidatedRouteState
   return {
     activeView: 'welcome',
     activeVideo: null,
-    watchReturnView: 'video',
+    watchReturnView: 'live',
     hasInvalidParams,
   };
 }

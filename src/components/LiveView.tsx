@@ -1,4 +1,4 @@
-import { Check, Eye, Forward, Loader2, Play, WifiOff } from 'lucide-react';
+import { ArrowRight, Check, Eye, Forward, Loader2, Play, WifiOff } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { subscribeLiveViewerCounts } from '../services/viewerStats';
 import { VideoItem } from '../types/media';
@@ -16,12 +16,63 @@ interface LiveViewProps {
   onSelectStream: (stream: VideoItem) => void;
 }
 
+interface InfoCardItem {
+  id: string;
+  index: string;
+  title: string;
+  summary: string;
+  eyebrow: string;
+  body: string[];
+}
+
+function CloseSolidIcon() {
+  return (
+    <svg viewBox="0 0 20 20" fill="currentColor" className="w-5 h-5" aria-hidden="true">
+      <path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22Z" />
+    </svg>
+  );
+}
+
+const INFO_CARDS: InfoCardItem[] = [
+  {
+    id: 'about-collab-extra',
+    index: '01.',
+    title: 'About CollabEXTRA',
+    summary:
+      'Accessible only to viewers in selected countries who cannot directly access iWant.',
+    eyebrow: 'About',
+    body: [
+      'CollabEXTRA is an independent, fan-made website created for viewers in selected countries and regions who cannot directly access iWant, providing a convenient way to watch PBB EXTRA live broadcasts in one place.',
+      'This website is intended solely for viewers outside directly supported iWant territories who want to follow PBB EXTRA live moments without regional access barriers.',
+      'CollabEXTRA is not affiliated with, endorsed by, sponsored by, or officially connected to Pinoy Big Brother (PBB), ABS-CBN, iWant, or any of their subsidiaries or partners.',
+      'We do not claim ownership of any third-party content featured on this website. All respective rights, trademarks, and content belong to their original owners and copyright holders.',
+      'Thank you for visiting CollabEXTRA!',
+    ],
+  },
+  {
+    id: 'live-playback-info',
+    index: '02.',
+    title: 'Live Playback Information',
+    summary: 'Adaptive HLS streaming, DVR rewind, and live playback notes.',
+    eyebrow: 'Live Playback',
+    body: [
+      'CollabEXTRA delivers the PBB EXTRA live broadcast using adaptive HLS playback with live DVR scrubbing and real-time viewer chat.',
+      'If you experience buffering, stream interruptions, loading delays, or sudden disconnections, we sincerely apologize for the inconvenience. These issues may occur due to upstream source stability, network conditions, or unexpected technical difficulties.',
+      'If playback stalls or encounters an error, please try refreshing the page or reloading the player to reconnect to the latest available broadcast edge.',
+      'Thank you for watching with CollabEXTRA!',
+    ],
+  },
+];
+
 export function LiveView({ streams, onSelectStream }: LiveViewProps) {
   const [liveCounts, setLiveCounts] = useState<Record<string, number>>({});
   const [liveThumbnails, setLiveThumbnails] = useState<Record<string, string>>(() =>
     getLiveThumbnailsSnapshot()
   );
-  const [shareStates, setShareStates] = useState<Record<string, 'idle' | 'loading' | 'copied' | 'error'>>({});
+  const [shareStates, setShareStates] = useState<
+    Record<string, 'idle' | 'loading' | 'copied' | 'error'>
+  >({});
+  const [selectedInfo, setSelectedInfo] = useState<InfoCardItem | null>(null);
   const shareTimersRef = useRef<Record<string, number>>({});
   const captureCallbacksRef = useRef<Record<string, () => Promise<string | null>>>({});
 
@@ -43,6 +94,17 @@ export function LiveView({ streams, onSelectStream }: LiveViewProps) {
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!selectedInfo) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedInfo(null);
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [selectedInfo]);
 
   const handleRegisterCapture = useCallback(
     (streamId: string, captureFn: (() => Promise<string | null>) | null) => {
@@ -82,7 +144,7 @@ export function LiveView({ streams, onSelectStream }: LiveViewProps) {
   const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
 
   return (
-    <div className="space-y-5 sm:space-y-7 lg:space-y-8">
+    <div className="space-y-8 sm:space-y-10 lg:space-y-12">
       {/* Header */}
       <section className="flex items-baseline justify-between gap-4 border-b border-[#E4E4DF] dark:border-[#2C2C28] pb-3 sm:pb-4">
         <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-[#161614] dark:text-[#F3F3EF]">
@@ -93,7 +155,7 @@ export function LiveView({ streams, onSelectStream }: LiveViewProps) {
         </span>
       </section>
 
-      {/* Live Stream Grid: 1 column on mobile, 2 on tablet, 3 on desktop */}
+      {/* Live Stream Grid / Featured Single Channel */}
       {streams.length === 0 ? (
         <div className="bg-white dark:bg-[#1A1A18] border border-[#E4E4DF] dark:border-[#2C2C28] rounded-xl p-8 sm:p-10 text-center">
           <p className="text-sm font-medium text-[#161614] dark:text-[#F3F3EF]">
@@ -101,8 +163,15 @@ export function LiveView({ streams, onSelectStream }: LiveViewProps) {
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5 lg:gap-6">
+        <div
+          className={
+            streams.length === 1
+              ? 'grid grid-cols-1 gap-6'
+              : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5 lg:gap-6'
+          }
+        >
           {streams.map((stream) => {
+            const isSingle = streams.length === 1;
             const isOffline = Boolean(stream.isOffline);
             const viewerCount = liveCounts[stream.id] ?? 0;
             const shareState = shareStates[stream.id] ?? 'idle';
@@ -124,7 +193,9 @@ export function LiveView({ streams, onSelectStream }: LiveViewProps) {
                 itemScope
                 itemType="https://schema.org/VideoObject"
                 aria-disabled={isOffline ? 'true' : undefined}
-                className={`flex flex-col bg-white dark:bg-[#1A1A18] border border-[#E4E4DF] dark:border-[#2C2C28] rounded-2xl overflow-hidden transition-colors duration-150 ${
+                className={`${
+                  isSingle ? 'grid grid-cols-1 lg:grid-cols-12 items-stretch' : 'flex flex-col'
+                } bg-white dark:bg-[#1A1A18] border border-[#E4E4DF] dark:border-[#2C2C28] rounded-2xl overflow-hidden transition-colors duration-150 ${
                   isOffline ? 'opacity-80 select-none cursor-not-allowed' : ''
                 }`}
               >
@@ -134,7 +205,11 @@ export function LiveView({ streams, onSelectStream }: LiveViewProps) {
                 <meta itemProp="thumbnailUrl" content={cardThumbnailUrl} />
 
                 {/* Live Snapshot Thumbnail (display only) */}
-                <div className="relative w-full aspect-video bg-[#1E1E1B] overflow-hidden">
+                <div
+                  className={`relative w-full aspect-video bg-[#1E1E1B] overflow-hidden ${
+                    isSingle ? 'lg:col-span-7' : ''
+                  }`}
+                >
                   <LiveStreamSnapshotThumbnail
                     stream={stream}
                     intervalMs={15_000}
@@ -170,11 +245,24 @@ export function LiveView({ streams, onSelectStream }: LiveViewProps) {
                 </div>
 
                 {/* Card Body */}
-                <div className="flex-1 p-4 sm:p-5 flex flex-col justify-between gap-4">
-                  <div className="space-y-1.5">
-                    <h2 className="font-display text-base sm:text-lg font-bold tracking-tight text-[#161614] dark:text-[#F3F3EF] leading-snug text-balance">
+                <div
+                  className={`flex-1 flex flex-col justify-between gap-4 ${
+                    isSingle ? 'lg:col-span-5 p-5 sm:p-6 lg:p-8' : 'p-4 sm:p-5'
+                  }`}
+                >
+                  <div className="space-y-2">
+                    <h2
+                      className={`font-display font-bold tracking-tight text-[#161614] dark:text-[#F3F3EF] leading-snug text-balance ${
+                        isSingle ? 'text-xl sm:text-2xl' : 'text-base sm:text-lg'
+                      }`}
+                    >
                       {stream.title}
                     </h2>
+                    {isSingle && (
+                      <p className="text-xs sm:text-sm text-[#64645E] dark:text-[#A3A39B] leading-relaxed">
+                        Watch the {stream.title} live broadcast feed with real-time chat, DVR rewind, and instant sharing.
+                      </p>
+                    )}
 
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-medium text-[#6B6B66] dark:text-[#A3A39D] tabular-nums">
                       {isOffline ? (
@@ -284,6 +372,106 @@ export function LiveView({ streams, onSelectStream }: LiveViewProps) {
               </article>
             );
           })}
+        </div>
+      )}
+
+      {/* About CollabEXTRA & Live Playback Information */}
+      <section aria-label="About and live playback information">
+        <div className="flex items-baseline justify-between gap-4 border-b border-[#E4E4DF] dark:border-[#2C2C28] pb-3 mb-4 sm:mb-5">
+          <h2 className="font-display text-lg sm:text-xl font-bold tracking-tight text-[#161614] dark:text-[#F3F3EF]">
+            About &amp; Live Playback
+          </h2>
+          <span className="text-xs text-[#6B6B66] dark:text-[#A3A39D] tabular-nums">
+            {INFO_CARDS.length} entries
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 lg:gap-6">
+          {INFO_CARDS.map((card) => (
+            <button
+              key={card.id}
+              type="button"
+              onClick={() => setSelectedInfo(card)}
+              className="text-left p-5 sm:p-6 rounded-2xl bg-white dark:bg-[#1A1A18] border border-[#E4E4DF] dark:border-[#2C2C28] hover:border-[#161614] dark:hover:border-[#52524D] transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D4ED8] flex flex-col justify-between gap-4"
+            >
+              <div className="space-y-2">
+                <div className="flex items-center gap-2 text-xs text-[#64645E] dark:text-[#A3A39B]">
+                  <span className="font-mono font-semibold text-[#1D4ED8] dark:text-[#60A5FA] tabular-nums">
+                    {card.index}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>{card.eyebrow}</span>
+                </div>
+                <h3 className="font-display text-base sm:text-lg font-bold text-[#161614] dark:text-[#F3F3EF]">
+                  {card.title}
+                </h3>
+                <p className="text-xs sm:text-sm text-[#64645E] dark:text-[#A3A39B] leading-relaxed">
+                  {card.summary}
+                </p>
+              </div>
+              <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#1D4ED8] dark:text-[#60A5FA]">
+                <span>Read details</span>
+                <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+              </span>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* Info Detail Modal */}
+      {selectedInfo && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={selectedInfo.title}
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+          onClick={() => setSelectedInfo(null)}
+        >
+          <div
+            className="w-full max-w-lg bg-white dark:bg-[#1A1A18] text-[#161614] dark:text-[#F3F3EF] rounded-2xl border border-[#E4E4DF] dark:border-[#2C2C28] overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4 px-6 py-5 border-b border-[#E4E4DF] dark:border-[#2C2C28]">
+              <div>
+                <p className="text-xs font-medium text-[#1D4ED8] dark:text-[#60A5FA] mb-1">
+                  {selectedInfo.eyebrow}
+                </p>
+                <h2 className="font-display text-xl font-bold tracking-tight text-[#161614] dark:text-[#F3F3EF]">
+                  {selectedInfo.title}
+                </h2>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setSelectedInfo(null)}
+                aria-label="Close details modal"
+                className="min-h-[44px] min-w-[44px] -mr-2 -mt-1 flex items-center justify-center rounded-lg text-[#52524D] dark:text-[#A3A39B] hover:bg-[#F1F1EE] dark:hover:bg-[#242421] hover:text-[#161614] dark:hover:text-[#F3F3EF] transition-colors duration-150 cursor-pointer shrink-0"
+              >
+                <CloseSolidIcon />
+              </button>
+            </div>
+
+            <div className="px-6 py-5 space-y-3 max-h-[60vh] overflow-y-auto">
+              {selectedInfo.body.map((paragraph, index) => (
+                <p
+                  key={index}
+                  className="text-sm text-[#3F3F3A] dark:text-[#D4D4CE] leading-relaxed"
+                >
+                  {paragraph}
+                </p>
+              ))}
+            </div>
+
+            <div className="px-6 py-4 bg-[#F7F7F5] dark:bg-[#141413] border-t border-[#E4E4DF] dark:border-[#2C2C28] flex items-center justify-end">
+              <button
+                type="button"
+                onClick={() => setSelectedInfo(null)}
+                className="px-4 py-2.5 min-h-[44px] rounded-lg border border-[#D8D8D2] dark:border-[#363631] bg-white dark:bg-[#1A1A18] text-sm font-medium text-[#161614] dark:text-[#F3F3EF] hover:bg-[#F1F1EE] dark:hover:bg-[#242421] transition-colors duration-150 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

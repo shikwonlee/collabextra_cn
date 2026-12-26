@@ -21,6 +21,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import Hls from 'hls.js';
 import shaka from 'shaka-player';
 import {
   exitDocumentFullscreen,
@@ -51,6 +52,7 @@ import {
   isDynamicHlsFeedUrl,
   isHlsStreamUrl,
   isProtectedVirtualUrl,
+  isXStreamUrl,
   markEdgeProxyFailed,
   markEdgeProxyHealthy,
   ProtectedStreamSession,
@@ -2140,16 +2142,18 @@ export async function loadShakaStreamWithFallbacks(options: {
   ensureShakaEdgeSchemeRegistered();
 
   const isDash = isDashStreamUrl(src, streamType);
-  const isHlsSource = !isDash || isHlsStreamUrl(src);
+  const isXSource = isXStreamUrl(src);
+  const isHlsSource = !isDash || isHlsStreamUrl(src) || isXSource;
 
   if (isHlsSource) {
     const isDynamicHls = isDynamicHlsFeedUrl(src);
-    const hasBackend = isDynamicHls || (await detectNodeBackendHost());
-    const maxAttempts = isDynamicHls
-      ? 1
-      : hasBackend
-        ? Math.max(1, getConfiguredEdgeProxyOrigins(null).length + 1)
-        : 0;
+    const hasBackend = isDynamicHls || isXSource || (await detectNodeBackendHost());
+    const maxAttempts =
+      isDynamicHls || isXSource
+        ? 1
+        : hasBackend
+          ? Math.max(1, getConfiguredEdgeProxyOrigins(null).length + 1)
+          : 0;
     const attemptedProxies = new Set<string>();
     let lastStatus: number | null = null;
 
@@ -2204,7 +2208,7 @@ export async function loadShakaStreamWithFallbacks(options: {
         onActiveProxyChange?.(null);
         if (isCancelled()) throw err;
         // 404 on a dynamic Kick stream means the streamer is genuinely offline
-        if (st === 404 && isDynamicHls) {
+        if ((st === 404 || st === 403) && (isDynamicHls || isXSource)) {
           throw err;
         }
         if (serverSession.proxyOrigin && st !== 404) {
@@ -2213,7 +2217,7 @@ export async function loadShakaStreamWithFallbacks(options: {
       }
     }
 
-    if (src.startsWith('/api/edge-fetch/')) {
+    if (src.startsWith('/api/edge-fetch/') || isXSource) {
       const status = lastStatus ?? 503;
       throw new shaka.util.Error(
         status === 400 || status === 401 || status === 403 || status === 404 || status === 410
@@ -2367,6 +2371,7 @@ export function DashShakaPlayer({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<shaka.Player | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
 
   const hideTimerRef = useRef<number | null>(null);
   const retryTimerRef = useRef<number | null>(null);
@@ -2516,6 +2521,15 @@ export function DashShakaPlayer({
       setResolutionLabel(`${videoEl.videoWidth}×${videoEl.videoHeight} Live`);
       return;
     }
+    const hls = hlsRef.current;
+    if (hls && hls.levels.length > 0) {
+      const activeIdx = hls.currentLevel >= 0 ? hls.currentLevel : hls.loadLevel;
+      const lvl = hls.levels[activeIdx];
+      if (lvl?.width && lvl?.height) {
+        setResolutionLabel(`${lvl.width}×${lvl.height} Live`);
+        return;
+      }
+    }
     const player = playerRef.current;
     if (player) {
       const active = player.getVariantTracks().find((t) => t.active);
@@ -2533,6 +2547,43 @@ export function DashShakaPlayer({
   }, [src]);
 
   const syncTracksFromPlayer = useCallback((applyInitialDefault = false) => {
+    const hls = hlsRef.current;
+    if (hls) {
+      const seenHeights = new Set<number>();
+      const parsed: QualityOption[] = [];
+      for (const lvl of hls.levels) {
+        if (typeof lvl.height === 'number' && lvl.height > 0 && !seenHeights.has(lvl.height)) {
+          seenHeights.add(lvl.height);
+          parsed.push({ height: lvl.height, label: `${lvl.height}p` });
+        }
+      }
+      parsed.sort((a, b) => b.height - a.height);
+      setQualities(parsed);
+      if (parsed.length > 0 && applyInitialDefault) {
+        const targetHeight = preferredHeightRef.current;
+        let bestIdx = hls.levels.findIndex((l) => l.height === targetHeight);
+        if (bestIdx < 0) bestIdx = hls.levels.findIndex((l) => l.height === 1080);
+        if (bestIdx < 0) {
+          let maxH = -1;
+          let maxB = -1;
+          hls.levels.forEach((l, idx) => {
+            const h = l.height ?? 0;
+            const b = l.bitrate ?? 0;
+            if (h > maxH || (h === maxH && b > maxB)) {
+              maxH = h;
+              maxB = b;
+              bestIdx = idx;
+            }
+          });
+        }
+        if (bestIdx >= 0) {
+          hls.currentLevel = bestIdx;
+          setSelectedQuality(hls.levels[bestIdx].height ?? parsed[0].height);
+        }
+      }
+      return;
+    }
+
     const player = playerRef.current;
     if (!player) return;
 
@@ -2575,7 +2626,7 @@ export function DashShakaPlayer({
     }
   }, []);
 
-  // Main Shaka initialization & lifecycle
+  // Main Shaka / HLS.js initialization & lifecycle
   useEffect(() => {
     let cancelled = false;
     const videoEl = videoRef.current;
@@ -2591,6 +2642,287 @@ export function DashShakaPlayer({
       }
     }
 
+    const isXSource = isXStreamUrl(src);
+    const isHlsSource = !isDashStreamUrl(src, streamType) || isHlsStreamUrl(src) || isXSource;
+    const useHlsJs = isHlsSource && Hls.isSupported();
+
+    if (useHlsJs) {
+      setStreamError(null);
+      reconnectAttemptsRef.current = 0;
+      setIsBuffering(true);
+      setStatusMessage('Connecting live feed…');
+
+      let hls: Hls | null = null;
+      let hlsNetworkRetries = 0;
+      let hlsMediaRetries = 0;
+      let lastHlsHttpStatus: number | null = null;
+
+      const startHlsJsPlayback = async () => {
+        try {
+          let playbackUrl = src;
+          let customErrorMsg: string | undefined;
+          let backendStatus: number | null = null;
+
+          if (isXSource || isDynamicHlsFeedUrl(src) || (await detectNodeBackendHost())) {
+            const session = await requestServerStreamSession({
+              url: src,
+              kind: 'hls',
+              isLive: true,
+              resync: reloadNonce > 0,
+              onErrorStatus: (status, message) => {
+                backendStatus = status;
+                if (message) customErrorMsg = message;
+              },
+            });
+            if (cancelled) return;
+            if (session?.manifestUrl) {
+              playbackUrl = session.manifestUrl;
+            } else if (
+              isXSource ||
+              src.startsWith('/api/edge-fetch/') ||
+              backendStatus === 401 ||
+              backendStatus === 403 ||
+              backendStatus === 404 ||
+              Boolean(customErrorMsg)
+            ) {
+              const code = backendStatus ?? 503;
+              setIsBuffering(false);
+              setStatusMessage('');
+              setStreamError({
+                code,
+                message: customErrorMsg || describeHttpStreamError(code),
+              });
+              onControlsVisibilityChangeRef.current(true);
+              return;
+            }
+          }
+
+          if (cancelled) return;
+
+          hls = new Hls({
+            enableWorker: true,
+            lowLatencyMode: true,
+            maxBufferLength: 24,
+            backBufferLength: 60,
+            maxBufferSize: isMobileDevice() ? 120_000_000 : 200_000_000,
+            startFragPrefetch: true,
+            fragLoadingTimeOut: 15_000,
+            fragLoadingMaxRetry: 6,
+            fragLoadingRetryDelay: 500,
+            levelLoadingTimeOut: 10_000,
+            levelLoadingMaxRetry: 5,
+            liveBackBufferLength: 60,
+          });
+          hlsRef.current = hls;
+
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            if (cancelled) return;
+            reconnectAttemptsRef.current = 0;
+            setStreamError(null);
+            syncTracksFromPlayer(true);
+            syncResolutionText();
+            setIsBuffering(false);
+            setStatusMessage('');
+
+            videoEl.muted = true;
+            setIsMuted(true);
+            void videoEl.play().catch(() => {
+              onControlsVisibilityChangeRef.current(true);
+            });
+          });
+
+          hls.on(Hls.Events.LEVEL_SWITCHED, () => {
+            if (cancelled) return;
+            syncResolutionText();
+          });
+
+          hls.on(Hls.Events.FRAG_BUFFERED, () => {
+            if (cancelled) return;
+            syncResolutionText();
+            if (!videoEl.paused && videoEl.readyState >= 2) {
+              setIsBuffering(false);
+              setStatusMessage('');
+            }
+          });
+
+          hls.on(Hls.Events.ERROR, (_event, data) => {
+            if (cancelled || !data) return;
+            const respCode =
+              typeof data.response?.code === 'number' && data.response.code >= 400
+                ? data.response.code
+                : null;
+            if (respCode !== null) {
+              lastHlsHttpStatus = respCode;
+            }
+
+            if (!data.fatal) return;
+
+            if (
+              data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+              (respCode === null || (respCode !== 403 && respCode !== 401 && respCode !== 410 && respCode !== 404)) &&
+              hlsNetworkRetries < 3
+            ) {
+              hlsNetworkRetries += 1;
+              setIsBuffering(true);
+              setStatusMessage('Reconnecting…');
+              hls?.startLoad();
+              return;
+            }
+
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsMediaRetries < 2) {
+              hlsMediaRetries += 1;
+              hls?.recoverMediaError();
+              return;
+            }
+
+            const errCode = respCode ?? lastHlsHttpStatus;
+            setIsBuffering(false);
+            setStatusMessage('');
+            setStreamError({
+              code: errCode,
+              message: describeHttpStreamError(errCode),
+            });
+            onControlsVisibilityChangeRef.current(true);
+          });
+
+          hls.loadSource(playbackUrl);
+          hls.attachMedia(videoEl);
+        } catch {
+          if (!cancelled) {
+            setIsBuffering(false);
+            setStatusMessage('');
+            setStreamError({
+              code: null,
+              message: describeHttpStreamError(null),
+            });
+            onControlsVisibilityChangeRef.current(true);
+          }
+        }
+      };
+
+      void startHlsJsPlayback();
+
+      const handleVideoPlay = () => {
+        if (cancelled) return;
+        isPlayingRef.current = true;
+        reconnectAttemptsRef.current = 0;
+        setStreamError(null);
+        setIsPlaying(true);
+        setIsBuffering(false);
+        setStatusMessage('');
+        onPlayingChangeRef.current(true);
+        scheduleAutoHide();
+      };
+
+      const handleVideoPause = () => {
+        if (cancelled) return;
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        onPlayingChangeRef.current(false);
+        clearHideTimer();
+        onControlsVisibilityChangeRef.current(true);
+      };
+
+      const handleVideoWaiting = () => {
+        if (!cancelled) {
+          setIsBuffering(true);
+          setStatusMessage('Buffering…');
+        }
+      };
+
+      const handleVideoPlaying = () => {
+        if (!cancelled) {
+          isPlayingRef.current = true;
+          reconnectAttemptsRef.current = 0;
+          setStreamError(null);
+          setIsPlaying(true);
+          setIsBuffering(false);
+          setStatusMessage('');
+          syncResolutionText();
+          onPlayingChangeRef.current(true);
+          scheduleAutoHide();
+        }
+      };
+
+      const handleLoadedMetadata = () => {
+        if (!cancelled) {
+          syncResolutionText();
+        }
+      };
+
+      const handleVolumeEvent = () => {
+        if (cancelled) return;
+        setIsMuted(videoEl.muted || videoEl.volume === 0);
+        setVolume(videoEl.volume);
+      };
+
+      const handleFirstGestureUnmute = (event: Event) => {
+        if (cancelled || userMutedRef.current) return;
+        const target = event.target as HTMLElement | null;
+        if (target?.closest('[data-unmute-chip="true"]')) {
+          return;
+        }
+        if (
+          target?.closest('[data-player-controls="true"]') ||
+          target?.closest('[aria-label="Back to videos"]')
+        ) {
+          window.removeEventListener('pointerdown', handleFirstGestureUnmute, true);
+          window.removeEventListener('click', handleFirstGestureUnmute, true);
+          window.removeEventListener('keydown', handleFirstGestureUnmute, true);
+          return;
+        }
+        if (videoEl.muted) {
+          videoEl.muted = false;
+          if (videoEl.volume === 0) {
+            videoEl.volume = 1;
+          }
+          setIsMuted(false);
+          setVolume(videoEl.volume);
+        }
+        if (!videoEl.muted) {
+          window.removeEventListener('pointerdown', handleFirstGestureUnmute, true);
+          window.removeEventListener('click', handleFirstGestureUnmute, true);
+          window.removeEventListener('keydown', handleFirstGestureUnmute, true);
+        }
+      };
+
+      videoEl.addEventListener('play', handleVideoPlay);
+      videoEl.addEventListener('pause', handleVideoPause);
+      videoEl.addEventListener('waiting', handleVideoWaiting);
+      videoEl.addEventListener('playing', handleVideoPlaying);
+      videoEl.addEventListener('loadedmetadata', handleLoadedMetadata);
+      videoEl.addEventListener('resize', handleLoadedMetadata);
+      videoEl.addEventListener('volumechange', handleVolumeEvent);
+
+      window.addEventListener('pointerdown', handleFirstGestureUnmute, true);
+      window.addEventListener('click', handleFirstGestureUnmute, true);
+      window.addEventListener('keydown', handleFirstGestureUnmute, true);
+
+      return () => {
+        cancelled = true;
+        clearHideTimer();
+        if (retryTimerRef.current !== null) {
+          window.clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
+        }
+        videoEl.removeEventListener('play', handleVideoPlay);
+        videoEl.removeEventListener('pause', handleVideoPause);
+        videoEl.removeEventListener('waiting', handleVideoWaiting);
+        videoEl.removeEventListener('playing', handleVideoPlaying);
+        videoEl.removeEventListener('loadedmetadata', handleLoadedMetadata);
+        videoEl.removeEventListener('resize', handleLoadedMetadata);
+        videoEl.removeEventListener('volumechange', handleVolumeEvent);
+        window.removeEventListener('pointerdown', handleFirstGestureUnmute, true);
+        window.removeEventListener('click', handleFirstGestureUnmute, true);
+        window.removeEventListener('keydown', handleFirstGestureUnmute, true);
+        if (hls) {
+          hls.destroy();
+          hls = null;
+        }
+        hlsRef.current = null;
+      };
+    }
+
     shaka.polyfill.installAll();
 
     if (!shaka.Player.isBrowserSupported()) {
@@ -2598,8 +2930,6 @@ export function DashShakaPlayer({
       setStatusMessage('Playback is not supported on this browser.');
       return;
     }
-
-    const isHlsSource = !isDashStreamUrl(src, streamType) || isHlsStreamUrl(src);
 
     // Create an ephemeral, tab-bound expiring virtual manifest session (0 Cloudflare Workers)
     const streamSession = createProtectedStreamSession(src, {
@@ -3055,15 +3385,35 @@ export function DashShakaPlayer({
   }, []);
 
   const getDvrBounds = useCallback(() => {
+    const hls = hlsRef.current;
     const player = playerRef.current;
     const videoEl = videoRef.current;
-    if (!player || !videoEl) return null;
+    if (!videoEl) return null;
+
+    if (hls) {
+      const sk = videoEl.seekable;
+      if (!sk || sk.length === 0) return null;
+      const seekStart = sk.start(0);
+      const seekEnd = sk.end(sk.length - 1);
+      if (!Number.isFinite(seekEnd) || seekEnd <= 0) return null;
+      const cur = videoEl.currentTime;
+      const effectiveMin = seekStart;
+      const effectiveMax = Math.max(effectiveMin, seekEnd);
+      const durationSec = Math.max(0, effectiveMax - effectiveMin);
+      const currentSec = Math.max(0, Math.min(durationSec, cur - effectiveMin));
+      const behindLiveSec = Math.max(0, effectiveMax - cur);
+      const liveToleranceSec = durationSec > 60 ? 28 : 16;
+      const isBehindLive = durationSec > 3 && behindLiveSec > liveToleranceSec;
+      return { effectiveMin, effectiveMax, durationSec, currentSec, isBehindLive };
+    }
+
+    if (!player) return null;
 
     const sr = player.seekRange();
     if (!Number.isFinite(sr.end) || sr.end <= 0) return null;
 
     const cur = videoEl.currentTime;
-    const isHlsPlayback = !isDashStreamUrl(src, streamType) || isHlsStreamUrl(src);
+    const isHlsPlayback = !isDashStreamUrl(src, streamType) || isHlsStreamUrl(src) || isXStreamUrl(src);
 
     if (isHlsPlayback) {
       const effectiveMin = sr.start;
@@ -3368,11 +3718,18 @@ export function DashShakaPlayer({
   );
 
   const jumpToLiveEdge = useCallback(() => {
+    const hls = hlsRef.current;
     const player = playerRef.current as (shaka.Player & { goToLive?: () => void }) | null;
     const videoEl = videoRef.current;
     const bounds = getDvrBounds();
     if (!videoEl || !bounds) return;
-    if (typeof player?.goToLive === 'function') {
+    if (hls) {
+      const livePos =
+        typeof hls.liveSyncPosition === 'number' && Number.isFinite(hls.liveSyncPosition)
+          ? hls.liveSyncPosition
+          : Math.max(bounds.effectiveMin, bounds.effectiveMax - 2);
+      videoEl.currentTime = Math.min(bounds.effectiveMax, Math.max(bounds.effectiveMin, livePos));
+    } else if (typeof player?.goToLive === 'function') {
       try {
         player.goToLive();
       } catch {
@@ -3454,10 +3811,29 @@ export function DashShakaPlayer({
 
   const handleQualityChange = useCallback(
     (e: ChangeEvent<HTMLSelectElement>) => {
-      const player = playerRef.current;
-      if (!player) return;
       const targetHeight = Number.parseInt(e.target.value, 10);
       if (!Number.isFinite(targetHeight)) return;
+      const hls = hlsRef.current;
+      if (hls) {
+        let bestIdx = -1;
+        let bestBitrate = -1;
+        hls.levels.forEach((lvl, idx) => {
+          if (lvl.height === targetHeight && (lvl.bitrate ?? 0) > bestBitrate) {
+            bestBitrate = lvl.bitrate ?? 0;
+            bestIdx = idx;
+          }
+        });
+        if (bestIdx >= 0) {
+          preferredHeightRef.current = targetHeight;
+          setSelectedQuality(targetHeight);
+          hls.currentLevel = bestIdx;
+        }
+        revealControls();
+        return;
+      }
+
+      const player = playerRef.current;
+      if (!player) return;
       const tracks = player
         .getVariantTracks()
         .filter((t) => t.height === targetHeight)

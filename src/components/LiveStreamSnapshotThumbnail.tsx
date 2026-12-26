@@ -11,6 +11,7 @@ import {
   isDashStreamUrl,
   isDynamicHlsFeedUrl,
   isHlsStreamUrl,
+  isXStreamUrl,
   requestServerStreamSession,
 } from '../utils/streamProtection';
 import { captureVideoFrameDataUrl } from '../utils/timelineThumbnails';
@@ -419,7 +420,7 @@ export function LiveStreamSnapshotThumbnail({
       usingNativeHls = true;
       void (async () => {
         let nativeUrl = rawUrl;
-        if (isDynamicHlsFeedUrl(rawUrl)) {
+        if (isDynamicHlsFeedUrl(rawUrl) || isXStreamUrl(rawUrl)) {
           const session = await requestServerStreamSession({
             url: rawUrl,
             kind: 'hls',

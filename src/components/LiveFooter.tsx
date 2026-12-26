@@ -86,8 +86,8 @@ export function LiveFooter({ onNavigate, isDark = false }: LiveFooterProps) {
           {onNavigate ? (
             <button
               type="button"
-              onClick={() => onNavigate('home')}
-              aria-label="CollabEXTRA Home"
+              onClick={() => onNavigate('live')}
+              aria-label="CollabEXTRA Live"
               className="inline-flex items-center min-h-[32px] shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D4ED8]"
             >
               {logoElement}
@@ -115,8 +115,8 @@ export function LiveFooter({ onNavigate, isDark = false }: LiveFooterProps) {
           {onNavigate ? (
             <button
               type="button"
-              onClick={() => onNavigate('home')}
-              aria-label="CollabEXTRA Home"
+              onClick={() => onNavigate('live')}
+              aria-label="CollabEXTRA Live"
               className="inline-flex items-center shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D4ED8]"
             >
               {logoElement}

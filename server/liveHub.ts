@@ -1216,9 +1216,9 @@ export function attachLiveHub(
 
       if (staleNonZeroStreams.length > 0) {
         await Promise.all(staleNonZeroStreams.slice(0, 3).map((sid) => refreshRtdbStreamSummary(sid)));
-      } else if (!didBootstrapRtdbV2 && (!raw || !raw['live-pbb-extra'])) {
+      } else if (!didBootstrapRtdbV2 && (!raw || !raw['live-pbb-extra-2'])) {
         didBootstrapRtdbV2 = true;
-        await refreshRtdbStreamSummary('live-pbb-extra');
+        await refreshRtdbStreamSummary('live-pbb-extra-2');
       }
     } catch {
       // Ignore transient RTDB count poll errors
@@ -1365,7 +1365,7 @@ export function attachLiveHub(
     const cleanText = sanitizeText(m.text);
     if (!cleanText || containsBlockedProfanity(cleanText)) return;
 
-    let targetStreamId = INITIAL_LIVE_STREAMS.find((s) => s.isLive && !s.isOffline)?.id || 'live-prime-time';
+    let targetStreamId = INITIAL_LIVE_STREAMS.find((s) => s.isLive && !s.isOffline)?.id || 'live-pbb-extra-2';
     let replyTo: LiveChatReplyRef | undefined;
 
     if (typeof m.reply_to_message?.message_id === 'number') {

@@ -1,10 +1,10 @@
-import { INITIAL_LIVE_STREAMS, INITIAL_VIDEOS } from '../data/mediaCatalog';
+import { INITIAL_LIVE_STREAMS } from '../data/mediaCatalog';
 import { AppView, VideoItem } from '../types/media';
 
 export const DEFAULT_SITE_NAME = 'CollabEXTRA';
-export const DEFAULT_SITE_TITLE = 'CollabEXTRA – PBB EXTRA VODs & Live Streams';
+export const DEFAULT_SITE_TITLE = 'CollabEXTRA – PBB EXTRA Live Stream';
 export const DEFAULT_SITE_DESCRIPTION =
-  'Watch PBB EXTRA full episode VOD replays and live streams in one place on CollabEXTRA, with fast playback and instant sharing.';
+  'Watch the PBB EXTRA live stream in real time on CollabEXTRA, with live viewer chat, fast playback, and instant sharing.';
 export const DEFAULT_SOCIAL_IMAGE = '/og/collabextra-default.png';
 
 export interface ResolvedPageMetadata {
@@ -146,49 +146,6 @@ export function buildPageMetadata(options: {
       imageAlt: image ? video.title : undefined,
       imageType,
       structuredData: videoSchema,
-    };
-  }
-
-  if (options.page === 'video') {
-    const image = resolveSocialShareImageUrl(DEFAULT_SOCIAL_IMAGE, origin);
-    const title = `Videos – PBB EXTRA VOD Replays | ${DEFAULT_SITE_NAME}`;
-    const description =
-      'Browse and watch all PBB EXTRA full episode VOD replays on CollabEXTRA with instant thumbnails, viewer stats, and timestamp sharing.';
-
-    return {
-      title,
-      description,
-      siteName: DEFAULT_SITE_NAME,
-      type: 'website',
-      url,
-      twitterCard: 'summary_large_image',
-      image,
-      imageAlt: title,
-      imageType: inferImageMimeType(image),
-      structuredData: {
-        '@context': 'https://schema.org',
-        '@type': 'CollectionPage',
-        name: title,
-        description,
-        url,
-        mainEntity: {
-          '@type': 'ItemList',
-          itemListElement: INITIAL_VIDEOS.map((item, idx) => ({
-            '@type': 'ListItem',
-            position: idx + 1,
-            item: {
-              '@type': 'VideoObject',
-              name: item.title,
-              description: item.description,
-              thumbnailUrl: resolveSocialShareImageUrl(item.thumbnailSrc, origin),
-              url: `${origin}/?page=video&id=${encodeURIComponent(item.id)}`,
-              ...(formatIsoDuration(item.durationSeconds)
-                ? { duration: formatIsoDuration(item.durationSeconds) }
-                : {}),
-            },
-          })),
-        },
-      },
     };
   }
 

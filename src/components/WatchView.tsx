@@ -31,7 +31,7 @@ import {
 } from '../utils/playbackProgress';
 import { copyTextToClipboard, createAuthenticatedShareUrl } from '../utils/shareLink';
 import {
-  createDynamicHlsPlaylistLoaderClass,
+  createDynamicHlsPlaylistLoaderClassFromTracker,
   createDynamicHlsPlaylistTracker,
   createProtectedHlsPlaylistLoaderClass,
   createProtectedStreamSession,
@@ -40,6 +40,7 @@ import {
   isDashStreamUrl,
   isDynamicHlsFeedUrl,
   isHlsStreamUrl,
+  isServerManagedHlsFeedUrl,
   isXStreamUrl,
   ProtectedStreamSession,
   requestServerStreamSession,
@@ -1614,20 +1615,18 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
         let playbackFile = rawUrl;
         let useCustomHlsLoader = false;
         let dynamicHlsTracker: DynamicHlsPlaylistTracker | null = null;
-        let dynamicHlsSessionMeta: {
-          manifestUrl: string;
-          expiresAt: number;
-        } | null = null;
 
         if (isHls && rawUrl) {
           // Mux allows CORS natively; resolving its playlists directly in the browser ensures Fastly
           // routes chunk URLs to the viewer's closest geo edge PoP instead of the Node server region.
           const isDynamicHls = isDynamicHlsFeedUrl(rawUrl);
+          const isServerManagedHls = isServerManagedHlsFeedUrl(rawUrl);
+          const isXSource = isXStreamUrl(rawUrl);
           const preferClientDirectEdge =
             !isLiveStream && /^https:\/\/stream\.mux\.com\//i.test(rawUrl) && hlsJsSupported;
           let resolvedViaServer = false;
           let lastServerErrStatus: number | null = null;
-          if (!preferClientDirectEdge && (isDynamicHls || (await detectNodeBackendHost()))) {
+          if (!preferClientDirectEdge && (isDynamicHls || isServerManagedHls || isXSource || (await detectNodeBackendHost()))) {
             const serverSession = await requestServerStreamSession({
               url: rawUrl,
               kind: 'hls',
@@ -1641,15 +1640,12 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
               playbackFile = serverSession.manifestUrl;
               useCustomHlsLoader = false;
               resolvedViaServer = true;
-              if (isDynamicHls && hlsJsSupported) {
-                dynamicHlsSessionMeta = {
-                  manifestUrl: serverSession.manifestUrl,
-                  expiresAt: serverSession.expiresAt,
-                };
+              if ((isDynamicHls || isServerManagedHls || isXSource) && hlsJsSupported) {
                 dynamicHlsTracker = createDynamicHlsPlaylistTracker({
                   sourceUrl: rawUrl,
                   initialMasterUrl: serverSession.manifestUrl,
                   initialExpiresAt: serverSession.expiresAt,
+                  initialMasterManifest: serverSession.directMasterManifest,
                   isLive: isLiveStream,
                 });
               }
@@ -1718,14 +1714,9 @@ export function WatchView({ video, initialStartSeconds, onBack }: WatchViewProps
                 pLoader: hlsDvrController.createPlaylistLoaderClass(),
                 fLoader: hlsDvrController.createFragmentLoaderClass(),
               }
-            : dynamicHlsSessionMeta
+            : dynamicHlsTracker
               ? {
-                  pLoader: createDynamicHlsPlaylistLoaderClass({
-                    sourceUrl: rawUrl,
-                    initialMasterUrl: dynamicHlsSessionMeta.manifestUrl,
-                    initialExpiresAt: dynamicHlsSessionMeta.expiresAt,
-                    isLive: isLiveStream,
-                  }),
+                  pLoader: createDynamicHlsPlaylistLoaderClassFromTracker(dynamicHlsTracker),
                 }
               : useCustomHlsLoader
                 ? {

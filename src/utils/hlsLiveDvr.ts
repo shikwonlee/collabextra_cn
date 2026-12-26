@@ -95,7 +95,9 @@ function normalizeTimelineKey(url: string): string {
 
 function getTimelineVariantSuffix(timelineKey: string): string {
   const match = timelineKey.match(/(\/p\/\d+\.m3u8)$/);
-  return match ? match[1] : '';
+  if (match) return match[1];
+  const segments = timelineKey.split('/').filter(Boolean);
+  return segments.length >= 2 ? `/${segments.slice(-2).join('/')}` : '';
 }
 
 function rewriteTagUri(line: string, baseUrl: string): string {
@@ -257,6 +259,10 @@ export class HlsLiveDvrController {
     this.unsubscribeEvictions = subscribeDvrEvictions(sessionId, (evictedKeys) => {
       this.handleEvictedChunks(evictedKeys);
     });
+  }
+
+  setDynamicTracker(tracker: DynamicHlsPlaylistTracker | null): void {
+    this.dynamicTracker = tracker;
   }
 
   getTotalDurationSeconds(): number {
@@ -600,6 +606,30 @@ export class HlsLiveDvrController {
         void (async () => {
           const tracker = controllerRef.dynamicTracker;
           const isDynamicMaster = Boolean(tracker && tracker.isMasterRequestUrl(context.url));
+
+          const inlineMaster = isDynamicMaster && tracker ? tracker.getInitialMasterManifest() : undefined;
+          if (isDynamicMaster && tracker && inlineMaster && inlineMaster.includes('#EXT-X-STREAM-INF')) {
+            tracker.onMasterLoaded(inlineMaster, window.location.origin);
+            await controllerRef.ensureHydrated();
+            if (this.stats.aborted || abortController.signal.aborted) return;
+            const nowPerf = performance.now();
+            this.stats.loading.first = nowPerf;
+            this.stats.loaded = inlineMaster.length;
+            this.stats.total = inlineMaster.length;
+            this.stats.loading.end = nowPerf;
+            callbacks.onSuccess(
+              {
+                url: context.url,
+                data: inlineMaster,
+                code: 200,
+              },
+              this.stats,
+              context,
+              null
+            );
+            return;
+          }
+
           if (tracker && !isDynamicMaster && !virtualSid) {
             targetUrl = await tracker.resolvePlaylistFetchUrl(context.url);
             if (this.stats.aborted || abortController.signal.aborted) return;
@@ -616,7 +646,7 @@ export class HlsLiveDvrController {
             !isDynamicMaster &&
             !virtualSid &&
             !res.ok &&
-            (res.status === 401 || res.status === 403 || res.status === 410)
+            (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410)
           ) {
             const freshUrl = await tracker.refreshAfterAuthFailure(context.url);
             if (this.stats.aborted || abortController.signal.aborted) return;
@@ -643,7 +673,7 @@ export class HlsLiveDvrController {
             return;
           }
 
-          const rawText = await res.text();
+          let rawText = await res.text();
           if (this.stats.aborted || abortController.signal.aborted) {
             return;
           }
@@ -656,11 +686,16 @@ export class HlsLiveDvrController {
           const finalUpstreamUrl = res.url || targetUrl;
           const isMasterPlaylist =
             rawText.includes('#EXT-X-STREAM-INF') || rawText.includes('#EXT-X-MEDIA:');
-          const isMediaPlaylist = rawText.includes('#EXTINF:');
+          const isMediaPlaylist = !isMasterPlaylist && rawText.includes('#EXTINF:');
 
           if (tracker && isMasterPlaylist && !isMediaPlaylist) {
             const base = resolveUri(finalUpstreamUrl, window.location.origin);
             tracker.onMasterLoaded(rawText, base);
+          } else if (tracker && !isDynamicMaster && !virtualSid && isMediaPlaylist) {
+            rawText = await tracker.processChildManifest(finalUpstreamUrl, rawText);
+            if (this.stats.aborted || abortController.signal.aborted) {
+              return;
+            }
           }
 
           let outputText = rawText;

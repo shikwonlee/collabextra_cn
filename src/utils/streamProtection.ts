@@ -1338,6 +1338,7 @@ export interface DynamicHlsPlaylistTracker {
   isMasterRequestUrl: (requestUrl: string) => boolean;
   ownsPlaylistUrl: (requestUrl: string) => boolean;
   getInitialMasterManifest: () => string | undefined;
+  setMasterSession: (masterUrl: string, expiresAt: number, masterManifest?: string) => void;
   onMasterLoaded: (manifestText: string, masterBaseUrl: string) => void;
   resolvePlaylistFetchUrl: (requestUrl: string) => Promise<string>;
   refreshAfterAuthFailure: (requestUrl: string) => Promise<string | null>;
@@ -1362,6 +1363,69 @@ function stripEndListDirective(manifestText: string): string {
     .join('\n');
 }
 
+function parseUrlTokenExpiryMs(rawUrl: string): number | null {
+  let minExpMs: number | null = null;
+  const recordExpSeconds = (sec: number) => {
+    if (!Number.isFinite(sec) || sec <= 1_000_000_000) return;
+    const ms = sec > 10_000_000_000 ? sec : sec * 1000;
+    if (minExpMs === null || ms < minExpMs) {
+      minExpMs = ms;
+    }
+  };
+
+  try {
+    const parsed = new URL(rawUrl, getCurrentOrigin());
+    const expParam =
+      parsed.searchParams.get('exp') ||
+      parsed.searchParams.get('expires') ||
+      parsed.searchParams.get('Expires');
+    if (expParam && /^\d{10,13}$/.test(expParam)) {
+      recordExpSeconds(Number.parseInt(expParam, 10));
+    }
+
+    const tokenParam = parsed.searchParams.get('token');
+    if (tokenParam && tokenParam.includes('.')) {
+      const parts = tokenParam.split('.');
+      if (parts.length >= 2) {
+        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = b64 + '==='.slice((b64.length + 3) % 4);
+        const payload = JSON.parse(atob(padded)) as { exp?: unknown };
+        if (typeof payload?.exp === 'number') {
+          recordExpSeconds(payload.exp);
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed URL or JWT
+  }
+
+  const hdMatch = rawUrl.match(/(?:hdntl|hdnea)=[^&]*?exp=(\d{10,13})\b/i);
+  if (hdMatch?.[1]) {
+    recordExpSeconds(Number.parseInt(hdMatch[1], 10));
+  }
+
+  return minExpMs;
+}
+
+function computeNextMasterRefreshAt(urls: Iterable<string>, masterUrl: string): number {
+  let earliestTokenExpMs: number | null = null;
+  for (const url of urls) {
+    const expMs = parseUrlTokenExpiryMs(url);
+    if (expMs !== null && (earliestTokenExpMs === null || expMs < earliestTokenExpMs)) {
+      earliestTokenExpMs = expMs;
+    }
+  }
+  const now = Date.now();
+  if (earliestTokenExpMs !== null && earliestTokenExpMs > now) {
+    return Math.max(now + 30_000, earliestTokenExpMs - 60_000);
+  }
+  // Static/non-expiring child URLs only hit master.m3u8 once unless an auth/404 failure occurs
+  if (/\/api\/s\/hls\/hls2_/.test(masterUrl)) {
+    return now + 15 * 60_000;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
 export function createDynamicHlsPlaylistTracker(options: {
   sourceUrl: string;
   initialMasterUrl: string;
@@ -1371,9 +1435,10 @@ export function createDynamicHlsPlaylistTracker(options: {
 }): DynamicHlsPlaylistTracker {
   let currentMasterUrl = options.initialMasterUrl;
   let currentMasterExpiresAt = options.initialExpiresAt;
-  const cachedMasterManifest = options.initialMasterManifest;
-  let nextRefreshAt = Date.now() + 3.5 * 60_000;
+  let cachedMasterManifest = options.initialMasterManifest;
+  let nextRefreshAt = Number.POSITIVE_INFINITY;
   let refreshPromise: Promise<boolean> | null = null;
+  let lastFailureRefreshAtMs = 0;
   let hasIndexedInitialMaster = false;
   let lastTailSegment = '';
   let lastAdvancedAtMs = Date.now();
@@ -1450,6 +1515,8 @@ export function createDynamicHlsPlaylistTracker(options: {
         }
       }
     }
+
+    nextRefreshAt = computeNextMasterRefreshAt(latestUrlByVariantKey.values(), currentMasterUrl);
   };
 
   const refreshMasterVariants = async (force = false): Promise<boolean> => {
@@ -1472,9 +1539,9 @@ export function createDynamicHlsPlaylistTracker(options: {
           if (freshSession) {
             currentMasterUrl = freshSession.manifestUrl;
             currentMasterExpiresAt = freshSession.expiresAt;
+            cachedMasterManifest = freshSession.directMasterManifest;
             if (freshSession.directMasterManifest) {
               indexMasterVariants(freshSession.directMasterManifest, getCurrentOrigin(), false);
-              nextRefreshAt = Date.now() + 4.5 * 60_000;
               return true;
             }
           }
@@ -1498,9 +1565,9 @@ export function createDynamicHlsPlaylistTracker(options: {
           if (retrySession) {
             currentMasterUrl = retrySession.manifestUrl;
             currentMasterExpiresAt = retrySession.expiresAt;
+            cachedMasterManifest = retrySession.directMasterManifest;
             if (retrySession.directMasterManifest) {
               indexMasterVariants(retrySession.directMasterManifest, getCurrentOrigin(), false);
-              nextRefreshAt = Date.now() + 4.5 * 60_000;
               return true;
             }
             const retryRes = await fetch(currentMasterUrl, {
@@ -1512,7 +1579,6 @@ export function createDynamicHlsPlaylistTracker(options: {
               if (retryText.includes('#EXTM3U')) {
                 const base = resolveAbsoluteUri(retryRes.url || currentMasterUrl, getCurrentOrigin());
                 indexMasterVariants(retryText, base, false);
-                nextRefreshAt = Date.now() + 4.5 * 60_000;
                 return true;
               }
             }
@@ -1526,7 +1592,6 @@ export function createDynamicHlsPlaylistTracker(options: {
         }
         const base = resolveAbsoluteUri(res.url || currentMasterUrl, getCurrentOrigin());
         indexMasterVariants(text, base, false);
-        nextRefreshAt = Date.now() + 4.5 * 60_000;
         return true;
       } catch {
         return false;
@@ -1546,19 +1611,24 @@ export function createDynamicHlsPlaylistTracker(options: {
   return {
     isMasterRequestUrl: (requestUrl: string) =>
       requestUrl === currentMasterUrl ||
-      /\/api\/s\/hls\/hls2_[^/]+\/master\.m3u8(?:\?|$)/.test(requestUrl),
+      /\/api\/s\/hls\/(?:hls2|ext|live1)_[^/]+\/master\.m3u8(?:\?|$)/.test(requestUrl),
 
     ownsPlaylistUrl: (requestUrl: string) =>
       requestUrl === currentMasterUrl ||
-      /\/api\/s\/hls\/hls2_[^/]+\/master\.m3u8(?:\?|$)/.test(requestUrl) ||
+      /\/api\/s\/hls\/(?:hls2|ext|live1)_[^/]+\/master\.m3u8(?:\?|$)/.test(requestUrl) ||
       Boolean(lookupVariantKey(requestUrl)),
 
     getInitialMasterManifest: () => cachedMasterManifest,
 
+    setMasterSession: (masterUrl: string, expiresAt: number, masterManifest?: string) => {
+      currentMasterUrl = masterUrl;
+      currentMasterExpiresAt = expiresAt;
+      cachedMasterManifest = masterManifest;
+    },
+
     onMasterLoaded: (manifestText: string, masterBaseUrl: string) => {
       indexMasterVariants(manifestText, masterBaseUrl, !hasIndexedInitialMaster);
       hasIndexedInitialMaster = true;
-      nextRefreshAt = Date.now() + 4.5 * 60_000;
     },
 
     resolvePlaylistFetchUrl: async (requestUrl: string) => {
@@ -1577,6 +1647,11 @@ export function createDynamicHlsPlaylistTracker(options: {
     refreshAfterAuthFailure: async (requestUrl: string) => {
       const variantKey = lookupVariantKey(requestUrl);
       if (!variantKey) return null;
+      const now = Date.now();
+      if (now - lastFailureRefreshAtMs < 10_000 && !refreshPromise) {
+        return null;
+      }
+      lastFailureRefreshAtMs = now;
       const ok = await refreshMasterVariants(true);
       if (!ok) return null;
       return latestUrlByVariantKey.get(variantKey) || null;
@@ -1620,15 +1695,7 @@ export function createDynamicHlsPlaylistTracker(options: {
   };
 }
 
-export function createDynamicHlsPlaylistLoaderClass(options: {
-  sourceUrl: string;
-  initialMasterUrl: string;
-  initialExpiresAt: number;
-  initialMasterManifest?: string;
-  isLive?: boolean;
-}) {
-  const tracker = createDynamicHlsPlaylistTracker(options);
-
+export function createDynamicHlsPlaylistLoaderClassFromTracker(tracker: DynamicHlsPlaylistTracker) {
   return class DynamicHlsPlaylistLoader {
     context: HlsLoaderContext | null = null;
     stats: HlsLoaderStats;
@@ -1692,7 +1759,7 @@ export function createDynamicHlsPlaylistLoaderClass(options: {
 
       void (async () => {
         const inlineMaster = isMaster ? tracker.getInitialMasterManifest() : undefined;
-        if (isMaster && inlineMaster) {
+        if (isMaster && inlineMaster && inlineMaster.includes('#EXT-X-STREAM-INF')) {
           tracker.onMasterLoaded(inlineMaster, getCurrentOrigin());
           const nowPerf = performance.now();
           this.stats.loading.first = nowPerf;
@@ -1722,7 +1789,7 @@ export function createDynamicHlsPlaylistLoaderClass(options: {
         if (
           !isMaster &&
           !res.ok &&
-          (res.status === 401 || res.status === 403 || res.status === 410)
+          (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410)
         ) {
           const freshUrl = await tracker.refreshAfterAuthFailure(context.url);
           if (this.stats.aborted || controller.signal.aborted) return;
@@ -1752,11 +1819,11 @@ export function createDynamicHlsPlaylistLoaderClass(options: {
         let rawText = await res.text();
         if (this.stats.aborted || controller.signal.aborted) return;
 
-        if (isMaster) {
+        if (isMaster && rawText.includes('#EXT-X-STREAM-INF')) {
           const base = resolveAbsoluteUri(res.url || context.url, getCurrentOrigin());
           tracker.onMasterLoaded(rawText, base);
-        } else {
-          rawText = await tracker.processChildManifest(targetUrl, rawText);
+        } else if (!isMaster) {
+          rawText = await tracker.processChildManifest(res.url || targetUrl, rawText);
         }
 
         this.stats.loaded = rawText.length;
@@ -1782,6 +1849,16 @@ export function createDynamicHlsPlaylistLoaderClass(options: {
       });
     }
   };
+}
+
+export function createDynamicHlsPlaylistLoaderClass(options: {
+  sourceUrl: string;
+  initialMasterUrl: string;
+  initialExpiresAt: number;
+  initialMasterManifest?: string;
+  isLive?: boolean;
+}) {
+  return createDynamicHlsPlaylistLoaderClassFromTracker(createDynamicHlsPlaylistTracker(options));
 }
 
 export async function createExpiringBlobManifestUrl(

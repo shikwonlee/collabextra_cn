@@ -41,6 +41,7 @@ import {
 import { HlsLiveDvrController } from '../utils/hlsLiveDvr';
 import {
   clearCachedDirectHlsSession,
+  createDynamicHlsPlaylistLoaderClassFromTracker,
   createDynamicHlsPlaylistTracker,
   createProtectedStreamSession,
   detectNodeBackendHost,
@@ -62,6 +63,7 @@ import {
   ProtectedStreamSession,
   requestServerStreamSession,
   resolveProtectedDashRequest,
+  ServerStreamSessionResponse,
 } from '../utils/streamProtection';
 import {
   captureVideoFrameDataUrl,
@@ -1634,7 +1636,7 @@ export function ensureShakaEdgeSchemeRegistered(): void {
     const serverDashMatch = parsedPathname.match(/^\/api\/s\/dash\/[^/]+\/([^/?#]+)$/);
     const serverHlsMatch = parsedPathname.match(/^\/api\/s\/hls\/([^/]+)\/(.+\.m3u8)$/);
     const matchedVariantTracker = (() => {
-      if (serverHlsMatch || !parsedPathname.toLowerCase().endsWith('.m3u8')) return null;
+      if (serverHlsMatch) return null;
       for (const tracker of dynamicHlsTrackersBySid.values()) {
         if (tracker.ownsPlaylistUrl(uri)) {
           return tracker;
@@ -1664,7 +1666,7 @@ export function ensureShakaEdgeSchemeRegistered(): void {
         const isMaster = serverHlsMatch ? hlsPath === 'master.m3u8' : Boolean(tracker?.isMasterRequestUrl(uri));
 
         const inlineMaster = isMaster && tracker ? tracker.getInitialMasterManifest() : undefined;
-        if (isMaster && tracker && inlineMaster) {
+        if (isMaster && tracker && inlineMaster && inlineMaster.includes('#EXT-X-STREAM-INF')) {
           tracker.onMasterLoaded(inlineMaster, window.location.origin);
           const encodedInline = new TextEncoder().encode(inlineMaster);
           return {
@@ -1698,7 +1700,7 @@ export function ensureShakaEdgeSchemeRegistered(): void {
           !isMaster &&
           tracker &&
           !serverRes.ok &&
-          (serverRes.status === 401 || serverRes.status === 403 || serverRes.status === 410)
+          (serverRes.status === 401 || serverRes.status === 403 || serverRes.status === 404 || serverRes.status === 410)
         ) {
           const freshUrl = await tracker.refreshAfterAuthFailure(uri);
           if (aborted) {
@@ -1755,7 +1757,7 @@ export function ensureShakaEdgeSchemeRegistered(): void {
         }
 
         let rawText = await serverRes.text();
-        if (isMaster && tracker) {
+        if (isMaster && tracker && rawText.includes('#EXT-X-STREAM-INF')) {
           const base = new URL(serverRes.url || fetchUrl, window.location.origin).toString();
           tracker.onMasterLoaded(rawText, base);
         } else if (!isMaster && tracker) {
@@ -2186,7 +2188,7 @@ export async function loadShakaStreamWithFallbacks(options: {
       attemptedProxies.add(serverSession.proxyOrigin);
       onActiveProxyChange?.(serverSession.proxyOrigin);
 
-      if (isDynamicHls) {
+      if (isDynamicHls || isServerManagedHls || isXSource) {
         const tracker = createDynamicHlsPlaylistTracker({
           sourceUrl: src,
           initialMasterUrl: serverSession.manifestUrl,
@@ -3016,6 +3018,7 @@ export function DashShakaPlayer({
       setStatusMessage('Connecting live feed…');
 
       let hls: Hls | null = null;
+      let dynamicTracker: DynamicHlsPlaylistTracker | null = null;
       let hlsNetworkRetries = 0;
       let hlsMediaRetries = 0;
       let hlsSessionRetries = 0;
@@ -3070,6 +3073,7 @@ export function DashShakaPlayer({
 
       const resolveHlsPlaybackUrl = async (forceResync: boolean) => {
         let playbackUrl = src;
+        let serverSession: ServerStreamSessionResponse | null = null;
         let customErrorMsg: string | undefined;
         let backendStatus: number | null = null;
 
@@ -3116,6 +3120,7 @@ export function DashShakaPlayer({
           }
           if (session?.manifestUrl) {
             playbackUrl = session.manifestUrl;
+            serverSession = session;
           } else if (
             isXSource ||
             src.startsWith('/api/edge-fetch/') ||
@@ -3127,7 +3132,7 @@ export function DashShakaPlayer({
             return { ok: false as const, code: backendStatus ?? 503, customErrorMsg };
           }
         }
-        return { ok: true as const, playbackUrl };
+        return { ok: true as const, playbackUrl, serverSession };
       };
 
       const startHlsJsPlayback = async () => {
@@ -3145,6 +3150,18 @@ export function DashShakaPlayer({
             return;
           }
           const playbackUrl = resolved.playbackUrl;
+          const isManagedStream =
+            isDynamicHlsFeedUrl(src) || isServerManagedHlsFeedUrl(src) || isXSource;
+          if (resolved.serverSession && isManagedStream) {
+            dynamicTracker = createDynamicHlsPlaylistTracker({
+              sourceUrl: src,
+              initialMasterUrl: resolved.serverSession.manifestUrl,
+              initialExpiresAt: resolved.serverSession.expiresAt,
+              initialMasterManifest: resolved.serverSession.directMasterManifest,
+              isLive: true,
+            });
+            hlsDvrController?.setDynamicTracker(dynamicTracker);
+          }
 
           if (cancelled) return;
 
@@ -3182,7 +3199,11 @@ export function DashShakaPlayer({
                   pLoader: hlsDvrController.createPlaylistLoaderClass() as never,
                   fLoader: hlsDvrController.createFragmentLoaderClass() as never,
                 }
-              : {}),
+              : dynamicTracker
+                ? {
+                    pLoader: createDynamicHlsPlaylistLoaderClassFromTracker(dynamicTracker) as never,
+                  }
+                : {}),
           });
           hlsRef.current = hls;
 
@@ -3263,6 +3284,13 @@ export function DashShakaPlayer({
                 void resolveHlsPlaybackUrl(true).then((fresh) => {
                   if (cancelled || !hls) return;
                   if (fresh && fresh.ok) {
+                    if (fresh.serverSession) {
+                      dynamicTracker?.setMasterSession(
+                        fresh.serverSession.manifestUrl,
+                        fresh.serverSession.expiresAt,
+                        fresh.serverSession.directMasterManifest
+                      );
+                    }
                     hls.loadSource(fresh.playbackUrl);
                     hls.startLoad();
                   } else {

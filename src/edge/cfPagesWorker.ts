@@ -2408,70 +2408,6 @@ function isCfHlsPlaylistUri(rawUrl: string): boolean {
   return clean.endsWith('.m3u8');
 }
 
-function rewriteCfMasterWithStatelessChildProxy(
-  normalizedMaster: string,
-  sid: string,
-  isEventPlayback: boolean,
-  env: WorkerEnv,
-  longTtl = false
-): string {
-  // Bucket expiry on 1-hour boundaries so segment/playlist paths stay identical across master refreshes
-  const childExp =
-    Math.ceil((Date.now() + (longTtl ? 6 : 2) * 60 * 60_000) / 3_600_000) * 3_600_000;
-  const evFlag: '0' | '1' = isEventPlayback ? '1' : '0';
-  const sealTokens = sid.startsWith('live1_') || sid.startsWith('ext_');
-  const signKey = getCfStreamSignKeySync(env);
-  const lines = normalizedMaster.split(/\r?\n/);
-  const output: string[] = [];
-  let variantIdx = 0;
-
-  const buildClassicChildUrl = (rawChildUrl: string, idx: number): string => {
-    const encodedU = sealTokens
-      ? sealCfUrlTokenSync(rawChildUrl, sid, env)
-      : toBase64Url(SYNC_UTF8_ENCODER.encode(rawChildUrl));
-    const resKey = `p/${idx}|${evFlag}|${encodedU}`;
-    const sig = signCfStreamTokenSync(sid, 'hls', resKey, childExp, env, signKey);
-    return `/api/s/hls/${sid}/p/${idx}.m3u8?u=${encodeURIComponent(encodedU)}&ev=${evFlag}&exp=${childExp}&sig=${sig}`;
-  };
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      output.push(line);
-      continue;
-    }
-    if (trimmed.startsWith('#')) {
-      const isPlaylistTag =
-        trimmed.startsWith('#EXT-X-MEDIA') ||
-        trimmed.startsWith('#EXT-X-I-FRAME-STREAM-INF') ||
-        trimmed.startsWith('#EXT-X-CONTENT-STEERING');
-      if (isPlaylistTag && trimmed.includes('URI="')) {
-        const uriMatches = [...line.matchAll(/URI="([^"]+)"/g)];
-        let rewrittenLine = line;
-        for (const m of uriMatches) {
-          const rawUri = m[1];
-          if (/^https?:\/\//i.test(rawUri) && isCfHlsPlaylistUri(rawUri)) {
-            const idx = variantIdx++;
-            const proxied = buildClassicChildUrl(rawUri, idx);
-            rewrittenLine = rewrittenLine.replace(`URI="${rawUri}"`, `URI="${proxied}"`);
-          }
-        }
-        output.push(rewrittenLine);
-      } else {
-        output.push(line);
-      }
-      continue;
-    }
-    if (/^https?:\/\//i.test(trimmed)) {
-      const idx = variantIdx++;
-      output.push(buildClassicChildUrl(trimmed, idx));
-    } else {
-      output.push(line);
-    }
-  }
-  return output.join('\n');
-}
-
 const CF_SAFE_REL_PATH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,220}$/;
 
 function isSafeCfRelativeSegmentPath(relR: string): boolean {
@@ -3530,10 +3466,10 @@ async function handleCloudflareLiveApi(
                   normalizedMaster,
                   sid,
                   env,
-                  isLive1Session,
+                  false,
                   true
                 )
-              : rewriteCfMasterWithStatelessChildProxy(normalizedMaster, sid, false, env, true);
+              : normalizedMaster;
         return new Response(bodyText, {
           status: 200,
           headers: {
@@ -3571,17 +3507,7 @@ async function handleCloudflareLiveApi(
       });
     }
 
-    const bodyText =
-      method === 'HEAD'
-        ? null
-        : resolved.isEventPlayback
-          ? resolved.masterText
-          : rewriteCfMasterWithStatelessChildProxy(
-              resolved.masterText,
-              sid,
-              resolved.isEventPlayback,
-              env
-            );
+    const bodyText = method === 'HEAD' ? null : resolved.masterText;
 
     return new Response(bodyText, {
       status: 200,

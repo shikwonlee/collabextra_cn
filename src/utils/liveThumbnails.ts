@@ -56,66 +56,88 @@ export function setLiveThumbnailForStream(streamId: string, thumbnailUrl: string
   notifyListeners();
 }
 
+let liveThumbnailsInFlight: Promise<Record<string, string>> | null = null;
+let liveThumbnailsFetchedAt = 0;
+const LIVE_THUMBNAILS_MIN_INTERVAL_MS = 45_000;
+
 export async function fetchServerLiveThumbnails(): Promise<Record<string, string>> {
-  const hasSameOrigin = await detectSameOriginNodeBackend();
-  const baseCandidates = getOrderedEdgeProxyCandidates(false);
-  const candidates = hasSameOrigin
-    ? ['', ...baseCandidates]
-    : baseCandidates.length > 0
-      ? baseCandidates
-      : [''];
-  const uniqueCandidates = Array.from(new Set(candidates));
-
-  for (const origin of uniqueCandidates) {
-    const endpoint = origin ? `${origin}/api/live-thumbnails` : '/api/live-thumbnails';
-    try {
-      const res = await fetchWithTimeout(
-        endpoint,
-        { method: 'GET', cache: 'no-store' },
-        4000
-      );
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (!res.ok || !ct.includes('application/json')) {
-        markEdgeProxyFailed(origin);
-        continue;
-      }
-
-      const data = (await res.json()) as {
-        thumbnails?: Record<string, { url?: unknown } | string>;
-      };
-
-      if (data.thumbnails && typeof data.thumbnails === 'object') {
-        let changed = false;
-        for (const [streamId, entry] of Object.entries(data.thumbnails)) {
-          if (!isValidLiveStreamId(streamId)) continue;
-          const rawUrl =
-            typeof entry === 'string'
-              ? entry
-              : entry && typeof entry === 'object' && typeof entry.url === 'string'
-                ? entry.url
-                : '';
-          if (!rawUrl) continue;
-          const resolvedUrl =
-            origin && rawUrl.startsWith('/') ? `${origin}${rawUrl}` : rawUrl;
-          if (!liveThumbnailMap.has(streamId) || origin === '') {
-            if (liveThumbnailMap.get(streamId) !== resolvedUrl) {
-              liveThumbnailMap.set(streamId, resolvedUrl);
-              changed = true;
-            }
-          }
-        }
-        if (changed) {
-          notifyListeners();
-        }
-        markEdgeProxyHealthy(origin);
-        if (Object.keys(data.thumbnails).length > 0 && origin === '') {
-          return buildThumbnailRecord();
-        }
-      }
-    } catch {
-      markEdgeProxyFailed(origin);
-    }
+  const now = Date.now();
+  if (now - liveThumbnailsFetchedAt < LIVE_THUMBNAILS_MIN_INTERVAL_MS) {
+    return buildThumbnailRecord();
+  }
+  if (liveThumbnailsInFlight) {
+    return liveThumbnailsInFlight;
   }
 
-  return buildThumbnailRecord();
+  liveThumbnailsInFlight = (async () => {
+    const hasSameOrigin = await detectSameOriginNodeBackend();
+    const baseCandidates = getOrderedEdgeProxyCandidates(false);
+    const candidates = hasSameOrigin ? ['', ...baseCandidates] : baseCandidates;
+    const uniqueCandidates = Array.from(new Set(candidates));
+
+    if (uniqueCandidates.length === 0) {
+      liveThumbnailsFetchedAt = Date.now();
+      return buildThumbnailRecord();
+    }
+
+    for (const origin of uniqueCandidates) {
+      const endpoint = origin ? `${origin}/api/live-thumbnails` : '/api/live-thumbnails';
+      try {
+        const res = await fetchWithTimeout(
+          endpoint,
+          { method: 'GET', cache: 'no-store' },
+          4000
+        );
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!res.ok || !ct.includes('application/json')) {
+          markEdgeProxyFailed(origin);
+          continue;
+        }
+
+        const data = (await res.json()) as {
+          thumbnails?: Record<string, { url?: unknown } | string>;
+        };
+
+        if (data.thumbnails && typeof data.thumbnails === 'object') {
+          let changed = false;
+          for (const [streamId, entry] of Object.entries(data.thumbnails)) {
+            if (!isValidLiveStreamId(streamId)) continue;
+            const rawUrl =
+              typeof entry === 'string'
+                ? entry
+                : entry && typeof entry === 'object' && typeof entry.url === 'string'
+                  ? entry.url
+                  : '';
+            if (!rawUrl) continue;
+            const resolvedUrl =
+              origin && rawUrl.startsWith('/') ? `${origin}${rawUrl}` : rawUrl;
+            if (!liveThumbnailMap.has(streamId) || origin === '') {
+              if (liveThumbnailMap.get(streamId) !== resolvedUrl) {
+                liveThumbnailMap.set(streamId, resolvedUrl);
+                changed = true;
+              }
+            }
+          }
+          if (changed) {
+            notifyListeners();
+          }
+          markEdgeProxyHealthy(origin);
+          if (Object.keys(data.thumbnails).length > 0 && origin === '') {
+            break;
+          }
+        }
+      } catch {
+        markEdgeProxyFailed(origin);
+      }
+    }
+
+    liveThumbnailsFetchedAt = Date.now();
+    return buildThumbnailRecord();
+  })();
+
+  try {
+    return await liveThumbnailsInFlight;
+  } finally {
+    liveThumbnailsInFlight = null;
+  }
 }

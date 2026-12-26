@@ -317,7 +317,6 @@ function buildShareMetadataCandidates(
     }
   }
 
-  add('');
   return ordered;
 }
 

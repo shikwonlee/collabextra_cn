@@ -8,6 +8,7 @@ import {
   LiveChatReplyRef,
 } from '../types/liveChat';
 import {
+  detectSameOriginLiveWsSupport,
   detectSameOriginNodeBackend,
   fetchWithTimeout,
   getOrderedEdgeProxyCandidates,
@@ -700,12 +701,15 @@ function stopFallbackTimers(): void {
 }
 
 async function checkBackendSupportsLiveWs(origin: string): Promise<boolean> {
+  if (!origin) {
+    return detectSameOriginLiveWsSupport();
+  }
   const cached = wsCapabilityCache.get(origin);
   if (cached && Date.now() - cached.checkedAt < 60_000) {
     return cached.supported;
   }
   try {
-    const healthUrl = origin ? `${origin}/api/health` : '/api/health';
+    const healthUrl = `${origin}/api/health`;
     const res = await fetchWithTimeout(healthUrl, { method: 'GET', cache: 'no-store' }, 3500);
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     if (res.ok && ct.includes('application/json')) {
@@ -1036,6 +1040,12 @@ function sendRtdbPresenceDelete(
   }
 }
 
+let rtdbViewerUnavailableUntil = 0;
+
+function isStatelessEdgeViewerHost(): boolean {
+  return !hasSameOriginNodeBackendSync() && getOrderedEdgeProxyCandidates(false).length === 0;
+}
+
 function startRtdbViewerFallbacks(dbUrl: string): void {
   if (rtdbViewerCleanupFn) {
     rtdbViewerCleanupFn();
@@ -1048,15 +1058,18 @@ function startRtdbViewerFallbacks(dbUrl: string): void {
   const refreshInFlightStreams = new Set<string>();
   let lastInitialBeatStreamId: string | null = null;
   let didBootstrapV2Summary = false;
-  let rtdbViewerUnavailable = false;
+  let rtdbViewerUnavailable = Date.now() < rtdbViewerUnavailableUntil;
   let consecutiveFailures = 0;
   let countPollTimer: number | null = null;
   let currentPollIntervalMs = RTDB_SUMMARY_POLL_SMALL_MS;
 
   const startHttpViewerFallback = () => {
     if (httpCountsPollTimer !== null || httpViewerHeartbeatTimer !== null) return;
+    const isEdgeOnly = isStatelessEdgeViewerHost();
+    const countsPollMs = isEdgeOnly ? 60_000 : 15_000;
+    const heartbeatMs = isEdgeOnly ? 90_000 : 30_000;
     const pollCountsHttp = async () => {
-      if (document.visibilityState === 'hidden') return;
+      if (document.visibilityState === 'hidden' || supabasePresenceStatus === 'subscribed') return;
       try {
         const data = await fetchJsonWithBackendFallback<{ counts?: Record<string, number> }>(
           '/api/viewers',
@@ -1072,11 +1085,17 @@ function startRtdbViewerFallbacks(dbUrl: string): void {
     };
     if (countListeners.size > 0) {
       void pollCountsHttp();
-      httpCountsPollTimer = window.setInterval(() => void pollCountsHttp(), 15_000);
+      httpCountsPollTimer = window.setInterval(() => void pollCountsHttp(), countsPollMs);
     }
     if (activeWatchStreamId) {
       const sendBeatHttp = () => {
-        if (document.visibilityState === 'hidden' || !activeWatchStreamId) return;
+        if (
+          document.visibilityState === 'hidden' ||
+          !activeWatchStreamId ||
+          supabasePresenceStatus === 'subscribed'
+        ) {
+          return;
+        }
         void fetchJsonWithBackendFallback<{ counts?: Record<string, number> }>(
           '/api/viewers/heartbeat',
           {
@@ -1097,9 +1116,17 @@ function startRtdbViewerFallbacks(dbUrl: string): void {
           .catch(() => {});
       };
       sendBeatHttp();
-      httpViewerHeartbeatTimer = window.setInterval(sendBeatHttp, 30_000);
+      httpViewerHeartbeatTimer = window.setInterval(sendBeatHttp, heartbeatMs);
     }
   };
+
+  if (rtdbViewerUnavailable) {
+    startHttpViewerFallback();
+    rtdbViewerCleanupFn = () => {
+      stopped = true;
+    };
+    return;
+  }
 
   const getDesiredPollIntervalMs = (countsMap: Record<string, number>): number => {
     let maxCount = 0;
@@ -1197,6 +1224,7 @@ function startRtdbViewerFallbacks(dbUrl: string): void {
         consecutiveFailures += 1;
         if (permanentFailure || consecutiveFailures >= 2) {
           rtdbViewerUnavailable = true;
+          rtdbViewerUnavailableUntil = Date.now() + 5 * 60_000;
           startHttpViewerFallback();
         }
         return;
@@ -1292,6 +1320,7 @@ function startRtdbViewerFallbacks(dbUrl: string): void {
         void maybeRefreshSummary(streamId, jitter, forceRefresh);
       } else if (res.status === 404 || res.status === 401 || res.status === 403) {
         rtdbViewerUnavailable = true;
+        rtdbViewerUnavailableUntil = Date.now() + 5 * 60_000;
         startHttpViewerFallback();
       }
     } catch {
@@ -1355,8 +1384,12 @@ function startLegacyViewerFallback(): void {
     return;
   }
 
+  const isEdgeOnly = isStatelessEdgeViewerHost();
+  const countsPollMs = isEdgeOnly ? 60_000 : 15_000;
+  const heartbeatMs = isEdgeOnly ? 90_000 : 30_000;
+
   const pollCounts = async () => {
-    if (document.visibilityState === 'hidden') return;
+    if (document.visibilityState === 'hidden' || supabasePresenceStatus === 'subscribed') return;
     try {
       const data = await fetchJsonWithBackendFallback<{ counts?: Record<string, number> }>(
         '/api/viewers',
@@ -1375,12 +1408,18 @@ function startLegacyViewerFallback(): void {
     void pollCounts();
     httpCountsPollTimer = window.setInterval(() => {
       void pollCounts();
-    }, 15_000);
+    }, countsPollMs);
   }
 
   if (activeWatchStreamId) {
     const sendBeat = () => {
-      if (document.visibilityState === 'hidden' || !activeWatchStreamId) return;
+      if (
+        document.visibilityState === 'hidden' ||
+        !activeWatchStreamId ||
+        supabasePresenceStatus === 'subscribed'
+      ) {
+        return;
+      }
       void fetchJsonWithBackendFallback<{ counts?: Record<string, number> }>(
         '/api/viewers/heartbeat',
         {
@@ -1401,7 +1440,7 @@ function startLegacyViewerFallback(): void {
         .catch(() => {});
     };
     sendBeat();
-    httpViewerHeartbeatTimer = window.setInterval(sendBeat, 30_000);
+    httpViewerHeartbeatTimer = window.setInterval(sendBeat, heartbeatMs);
   }
 }
 
@@ -1521,7 +1560,7 @@ function ensureSupabaseViewerPresence(): void {
         syncSubscriptionsOverWs();
       }
     }
-  }, 5000);
+  }, 10_000);
 
   const channel = supabase.channel(SUPABASE_VIEWER_PRESENCE_CHANNEL, {
     config: {
@@ -2055,10 +2094,11 @@ function startHttpChatPolling(): void {
       // Ignore transient poll errors
     }
   };
+  const chatPollMs = isStatelessEdgeViewerHost() ? 8000 : 4500;
   void syncOnce();
   httpChatPollTimer = window.setInterval(() => {
     void syncOnce();
-  }, 4500);
+  }, chatPollMs);
 }
 
 function scheduleReconnect(): void {

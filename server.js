@@ -5,401 +5,34 @@ import crypto2 from "node:crypto";
 import fs2 from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import express2 from "express";
 
 // src/data/mediaCatalog.ts
-var INITIAL_VIDEOS = [
-  {
-    id: "ep1",
-    title: "Episode 1 \xB7 23rd Nov 2026 \xB7 5h 20m 9s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "5h 20m 9s",
-    durationSeconds: 19209,
-    resolution: "1080p",
-    publishedAt: "23rd Nov 2026",
-    description: "PBB EXTRA Episode 1 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/PtOAzJ38rR1CqVSbDfq7q33fBGGWhRPzfpFx00T6ldJg/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/PtOAzJ38rR1CqVSbDfq7q33fBGGWhRPzfpFx00T6ldJg.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/PtOAzJ38rR1CqVSbDfq7q33fBGGWhRPzfpFx00T6ldJg/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep2",
-    title: "Episode 2 \xB7 24th Nov 2026 \xB7 5h 2m 39s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "5h 2m 39s",
-    durationSeconds: 18159,
-    resolution: "1080p",
-    publishedAt: "24th Nov 2026",
-    description: "PBB EXTRA Episode 2 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/400kASnAgh4zfcbbcfliXzhoYzSwGnOuKxFqbUOUkXJg/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/400kASnAgh4zfcbbcfliXzhoYzSwGnOuKxFqbUOUkXJg.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/400kASnAgh4zfcbbcfliXzhoYzSwGnOuKxFqbUOUkXJg/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep3",
-    title: "Episode 3 \xB7 25th Nov 2026 \xB7 5h 12m 8s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "5h 12m 8s",
-    durationSeconds: 18728,
-    resolution: "1080p",
-    publishedAt: "25th Nov 2026",
-    description: "PBB EXTRA Episode 3 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/00d0189hgVjxuH6t6yWW8Aonn4GSTABtrw1nyOC5602LAU/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/00d0189hgVjxuH6t6yWW8Aonn4GSTABtrw1nyOC5602LAU.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/00d0189hgVjxuH6t6yWW8Aonn4GSTABtrw1nyOC5602LAU/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep4",
-    title: "Episode 4 Part 1 \xB7 26th Nov 2026 \xB7 3h 10m 27s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "3h 10m 27s",
-    durationSeconds: 11427,
-    resolution: "1080p",
-    publishedAt: "26th Nov 2026",
-    description: "PBB EXTRA Episode 4 Part 1 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/btnwG02hA31XFGW2DVwkKmfwpU01HfMmd02dMQJpiYaeZ00/thumbnail.jpg?time=6584",
-    videoUrl: "https://stream.mux.com/btnwG02hA31XFGW2DVwkKmfwpU01HfMmd02dMQJpiYaeZ00.m3u8",
-    skipSegment: {
-      startSeconds: 0,
-      endSeconds: 20 * 60 + 5,
-      label: "Skip"
-    },
-    sequenceFrames: [
-      "https://image.mux.com/btnwG02hA31XFGW2DVwkKmfwpU01HfMmd02dMQJpiYaeZ00/thumbnail.jpg?time=6584"
-    ]
-  },
-  {
-    id: "ep5",
-    title: "Episode 4 Part 2 \xB7 26th Nov 2026 \xB7 3h 22m 24s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "3h 22m 24s",
-    durationSeconds: 12144,
-    resolution: "1080p",
-    publishedAt: "26th Nov 2026",
-    description: "PBB EXTRA Episode 4 Part 2 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/MpYEv2ic01W9CrMnGTGnbsNCcvgOGxLDzv2TSmqljcmw/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/MpYEv2ic01W9CrMnGTGnbsNCcvgOGxLDzv2TSmqljcmw.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/MpYEv2ic01W9CrMnGTGnbsNCcvgOGxLDzv2TSmqljcmw/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep6",
-    title: "Episode 5 Part 1 \xB7 27th Nov 2026 \xB7 3h 56m 42s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "3h 56m 42s",
-    durationSeconds: 14202,
-    resolution: "1080p",
-    publishedAt: "27th Nov 2026",
-    description: "PBB EXTRA Episode 5 Part 1 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/TF4gpmAIRFx9qjCkKG5AZAi5wuGCRIsobyFhGy1NAKE/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/TF4gpmAIRFx9qjCkKG5AZAi5wuGCRIsobyFhGy1NAKE.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/TF4gpmAIRFx9qjCkKG5AZAi5wuGCRIsobyFhGy1NAKE/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep7",
-    title: "Episode 5 Part 2 \xB7 27th Nov 2026 \xB7 2h 46m 23s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "2h 46m 23s",
-    durationSeconds: 9983,
-    resolution: "1080p",
-    publishedAt: "27th Nov 2026",
-    description: "PBB EXTRA Episode 5 Part 2 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/pDgqDSsb66k6TezMcN01nq3fbSEXyXHG5so7yUkNrNMU/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/pDgqDSsb66k6TezMcN01nq3fbSEXyXHG5so7yUkNrNMU.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/pDgqDSsb66k6TezMcN01nq3fbSEXyXHG5so7yUkNrNMU/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep8",
-    title: "Episode 6 Part 1 \xB7 28th Nov 2026 \xB7 3h 56m 36s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "3h 56m 36s",
-    durationSeconds: 14196,
-    resolution: "1080p",
-    publishedAt: "28th Nov 2026",
-    description: "PBB EXTRA Episode 6 Part 1 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/51s9v5WwaZQeVabiQbLJX7oiKJOoB4gljYG11p94sRw/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/51s9v5WwaZQeVabiQbLJX7oiKJOoB4gljYG11p94sRw.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/51s9v5WwaZQeVabiQbLJX7oiKJOoB4gljYG11p94sRw/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep9",
-    title: "Episode 6 Part 2 \xB7 28th Nov 2026 \xB7 2h 53m 11s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "2h 53m 11s",
-    durationSeconds: 10391,
-    resolution: "1080p",
-    publishedAt: "28th Nov 2026",
-    description: "PBB EXTRA Episode 6 Part 2 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/reX6FQ26M9dGeG7uehb8VjC9nptEyFJ01DkEKRi1PN01c/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/reX6FQ26M9dGeG7uehb8VjC9nptEyFJ01DkEKRi1PN01c.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/reX6FQ26M9dGeG7uehb8VjC9nptEyFJ01DkEKRi1PN01c/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep10",
-    title: "Episode 7 Part 1 \xB7 29th Nov 2026 \xB7 2h 58m 39s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "2h 58m 39s",
-    durationSeconds: 10719,
-    resolution: "1080p",
-    publishedAt: "29th Nov 2026",
-    description: "PBB EXTRA Episode 7 Part 1 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/rqH5iIUw4cGsL4j01RXSjsAKEJWIxdbc7euxcR01RIWyg/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/rqH5iIUw4cGsL4j01RXSjsAKEJWIxdbc7euxcR01RIWyg.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/rqH5iIUw4cGsL4j01RXSjsAKEJWIxdbc7euxcR01RIWyg/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep11",
-    title: "Episode 7 Part 2 \xB7 29th Nov 2026 \xB7 3h 49m 36s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "3h 49m 36s",
-    durationSeconds: 13776,
-    resolution: "1080p",
-    publishedAt: "29th Nov 2026",
-    description: "PBB EXTRA Episode 7 Part 2 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/U9VqxQb5NdJb9qUurxxsQ5zvkhNQTVK5Fiy6mqDnWsg/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/U9VqxQb5NdJb9qUurxxsQ5zvkhNQTVK5Fiy6mqDnWsg.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/U9VqxQb5NdJb9qUurxxsQ5zvkhNQTVK5Fiy6mqDnWsg/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep12",
-    title: "Episode 8 Part 1 \xB7 30th Nov 2026 \xB7 4h 0m 34s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "4h 0m 34s",
-    durationSeconds: 14434,
-    resolution: "1080p",
-    publishedAt: "30th Nov 2026",
-    description: "PBB EXTRA Episode 8 Part 1 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/yGz029EJaLeNg61EmBn01pouwy5n1EESDu701xFiup1Two/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/yGz029EJaLeNg61EmBn01pouwy5n1EESDu701xFiup1Two.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/yGz029EJaLeNg61EmBn01pouwy5n1EESDu701xFiup1Two/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep13",
-    title: "Episode 8 Part 2 \xB7 30th Nov 2026 \xB7 2h 57m 11s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "2h 57m 11s",
-    durationSeconds: 10631,
-    resolution: "1080p",
-    publishedAt: "30th Nov 2026",
-    description: "PBB EXTRA Episode 8 Part 2 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/TAN2Qf8i00Nc5BbZ4mW5mZ1XEMNpC1AmVfSgrQCbhvfk/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/TAN2Qf8i00Nc5BbZ4mW5mZ1XEMNpC1AmVfSgrQCbhvfk.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/TAN2Qf8i00Nc5BbZ4mW5mZ1XEMNpC1AmVfSgrQCbhvfk/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep14",
-    title: "Episode 9 Part 1 \xB7 1st Dec 2026 \xB7 5h 21m 2s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "5h 21m 2s",
-    durationSeconds: 19262,
-    resolution: "1080p",
-    publishedAt: "1st Dec 2026",
-    description: "PBB EXTRA Episode 9 Part 1 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/00jV34RHC2A23VR5ZsKaxc2GQcq02IffBCNqmgNcDKeP8/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/00jV34RHC2A23VR5ZsKaxc2GQcq02IffBCNqmgNcDKeP8.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/00jV34RHC2A23VR5ZsKaxc2GQcq02IffBCNqmgNcDKeP8/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep15",
-    title: "Episode 9 Part 2 \xB7 1st Dec 2026 \xB7 4h 44m 25s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "4h 44m 25s",
-    durationSeconds: 17065,
-    resolution: "1080p",
-    publishedAt: "1st Dec 2026",
-    description: "PBB EXTRA Episode 9 Part 2 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/MSwmbjf2A401ZnYDWCiSi02UzaKnsKwBGeGYP87nBvuiA/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/MSwmbjf2A401ZnYDWCiSi02UzaKnsKwBGeGYP87nBvuiA.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/MSwmbjf2A401ZnYDWCiSi02UzaKnsKwBGeGYP87nBvuiA/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep16",
-    title: "Episode 10 Part 1 \xB7 2nd Dec 2026 \xB7 4h 55m 32s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "4h 55m 32s",
-    durationSeconds: 17732,
-    resolution: "1080p",
-    publishedAt: "2nd Dec 2026",
-    description: "PBB EXTRA Episode 10 Part 1 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/IKAKOiwe9eSzeTsPUz7R5UDYCb3rCvbx7UUh01Yj7Iz00/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/IKAKOiwe9eSzeTsPUz7R5UDYCb3rCvbx7UUh01Yj7Iz00.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/IKAKOiwe9eSzeTsPUz7R5UDYCb3rCvbx7UUh01Yj7Iz00/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep17",
-    title: "Episode 10 Part 2 \xB7 2nd Dec 2026 \xB7 4h 17m 49s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "4h 17m 49s",
-    durationSeconds: 15469,
-    resolution: "1080p",
-    publishedAt: "2nd Dec 2026",
-    description: "PBB EXTRA Episode 10 Part 2 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/cSaIGlzX29901QOqOrbPNSfjiIAy7ZwSYZpswEO001bWY/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/cSaIGlzX29901QOqOrbPNSfjiIAy7ZwSYZpswEO001bWY.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/cSaIGlzX29901QOqOrbPNSfjiIAy7ZwSYZpswEO001bWY/thumbnail.jpg"
-    ]
-  },
-  {
-    id: "ep18",
-    title: "Episode 10 Part 3 \xB7 2nd Dec 2026 \xB7 4h 22m 15s",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "4h 22m 15s",
-    durationSeconds: 15735,
-    resolution: "1080p",
-    publishedAt: "2nd Dec 2026",
-    description: "PBB EXTRA Episode 10 Part 3 VOD replay.",
-    thumbnailSrc: "https://image.mux.com/vNfUsK949M4u9nttUi8rAfebj1Hi6G9qbXqpQPwsXwE/thumbnail.jpg",
-    videoUrl: "https://stream.mux.com/vNfUsK949M4u9nttUi8rAfebj1Hi6G9qbXqpQPwsXwE.m3u8",
-    sequenceFrames: [
-      "https://image.mux.com/vNfUsK949M4u9nttUi8rAfebj1Hi6G9qbXqpQPwsXwE/thumbnail.jpg"
-    ]
-  }
-];
+var INITIAL_VIDEOS = [];
 var INITIAL_LIVE_STREAMS = [
   {
-    id: "live-prime-time",
-    title: "PRIME TIME",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "Live",
-    durationSeconds: 0,
-    resolution: "1080p",
-    publishedAt: "Live",
-    description: "PRIME TIME live stream.",
-    thumbnailSrc: "",
-    videoUrl: "/api/edge-fetch/2/manifest.mpd",
-    streamType: "dash-shaka",
-    isLive: true
-  },
-  {
-    id: "live-pbb-extra",
-    title: "PBB 3.0 EXTRA",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "Live",
-    durationSeconds: 0,
-    resolution: "1080p",
-    publishedAt: "Live",
-    description: "PBB 3.0 EXTRA live stream.",
-    thumbnailSrc: "",
-    videoUrl: "/api/edge-fetch/1/manifest.mpd",
-    streamType: "dash-shaka",
-    isLive: true
-  },
-  {
-    id: "live-pbb-house-talk",
-    title: "PBB HOUSE TALK",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "Live",
-    durationSeconds: 0,
-    resolution: "1080p",
-    publishedAt: "Live",
-    description: "PBB HOUSE TALK live stream.",
-    thumbnailSrc: "",
-    videoUrl: "/api/edge-fetch/3/manifest.mpd",
-    streamType: "dash-shaka",
-    isLive: true,
-    isOffline: true
-  },
-  {
     id: "live-pbb-extra-2",
-    title: "PBB EXTRA STREAM 2",
+    title: "PBB EXTRA",
     creator: "CollabEXTRA",
     category: "Studio",
     durationLabel: "Live",
     durationSeconds: 0,
     resolution: "1080p",
     publishedAt: "Live",
-    description: "PBB EXTRA STREAM 2 live stream.",
+    description: "PBB EXTRA live stream.",
     thumbnailSrc: "",
-    videoUrl: "/api/edge-fetch/hls2/master.m3u8",
+    videoUrl: "/api/edge-fetch/live1/master.m3u8",
     streamType: "hls",
-    isLive: true
-  },
-  {
-    id: "live-pbb-extra-3",
-    title: "PBB EXTRA STREAM 3",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "Live",
-    durationSeconds: 0,
-    resolution: "1080p",
-    publishedAt: "Live",
-    description: "PBB EXTRA STREAM 3 live stream.",
-    thumbnailSrc: "",
-    videoUrl: "https://183.giatvcdn.com/ssh101/ssh101/pbb3s2/playlist.m3u8",
-    isLive: true
-  },
-  {
-    id: "live-pbb-extra-4",
-    title: "PBB EXTRA STREAM 4",
-    creator: "CollabEXTRA",
-    category: "Studio",
-    durationLabel: "Live",
-    durationSeconds: 0,
-    resolution: "1080p",
-    publishedAt: "Live",
-    description: "PBB EXTRA STREAM 4 live stream.",
-    thumbnailSrc: "",
-    videoUrl: "https://183.giatvcdn.com/ssh101/ssh101/pbb3s3/playlist.m3u8",
     isLive: true
   }
 ];
 
 // src/utils/seoMetadata.ts
 var DEFAULT_SITE_NAME = "CollabEXTRA";
-var DEFAULT_SITE_TITLE = "CollabEXTRA \u2013 PBB EXTRA VODs & Live Streams";
-var DEFAULT_SITE_DESCRIPTION = "Watch PBB EXTRA full episode VOD replays and live streams in one place on CollabEXTRA, with fast playback and instant sharing.";
+var DEFAULT_SITE_TITLE = "CollabEXTRA \u2013 PBB EXTRA Live Stream";
+var DEFAULT_SITE_DESCRIPTION = "Watch the PBB EXTRA live stream in real time on CollabEXTRA, with live viewer chat, fast playback, and instant sharing.";
 var DEFAULT_SOCIAL_IMAGE = "/og/collabextra-default.png";
 function resolveSocialShareImageUrl(rawThumbnailUrl, origin) {
   const trimmed = (rawThumbnailUrl || "").trim();
@@ -495,44 +128,6 @@ function buildPageMetadata(options) {
       imageAlt: image2 ? video.title : void 0,
       imageType,
       structuredData: videoSchema
-    };
-  }
-  if (options.page === "video") {
-    const image2 = resolveSocialShareImageUrl(DEFAULT_SOCIAL_IMAGE, origin);
-    const title = `Videos \u2013 PBB EXTRA VOD Replays | ${DEFAULT_SITE_NAME}`;
-    const description = "Browse and watch all PBB EXTRA full episode VOD replays on CollabEXTRA with instant thumbnails, viewer stats, and timestamp sharing.";
-    return {
-      title,
-      description,
-      siteName: DEFAULT_SITE_NAME,
-      type: "website",
-      url,
-      twitterCard: "summary_large_image",
-      image: image2,
-      imageAlt: title,
-      imageType: inferImageMimeType(image2),
-      structuredData: {
-        "@context": "https://schema.org",
-        "@type": "CollectionPage",
-        name: title,
-        description,
-        url,
-        mainEntity: {
-          "@type": "ItemList",
-          itemListElement: INITIAL_VIDEOS.map((item, idx) => ({
-            "@type": "ListItem",
-            position: idx + 1,
-            item: {
-              "@type": "VideoObject",
-              name: item.title,
-              description: item.description,
-              thumbnailUrl: resolveSocialShareImageUrl(item.thumbnailSrc, origin),
-              url: `${origin}/?page=video&id=${encodeURIComponent(item.id)}`,
-              ...formatIsoDuration(item.durationSeconds) ? { duration: formatIsoDuration(item.durationSeconds) } : {}
-            }
-          }))
-        }
-      }
     };
   }
   if (options.page === "live") {
@@ -2440,9 +2035,9 @@ ${bodyText}`;
       broadcastViewerCountsSoon(true);
       if (staleNonZeroStreams.length > 0) {
         await Promise.all(staleNonZeroStreams.slice(0, 3).map((sid) => refreshRtdbStreamSummary(sid)));
-      } else if (!didBootstrapRtdbV2 && (!raw || !raw["live-pbb-extra"])) {
+      } else if (!didBootstrapRtdbV2 && (!raw || !raw["live-pbb-extra-2"])) {
         didBootstrapRtdbV2 = true;
-        await refreshRtdbStreamSummary("live-pbb-extra");
+        await refreshRtdbStreamSummary("live-pbb-extra-2");
       }
     } catch {
     } finally {
@@ -2567,7 +2162,7 @@ ${bodyText}`;
     if (String(m.chat?.id ?? "") !== tg.groupId) return;
     const cleanText = sanitizeText(m.text);
     if (!cleanText || containsBlockedProfanity(cleanText)) return;
-    let targetStreamId = INITIAL_LIVE_STREAMS.find((s) => s.isLive && !s.isOffline)?.id || "live-prime-time";
+    let targetStreamId = INITIAL_LIVE_STREAMS.find((s) => s.isLive && !s.isOffline)?.id || "live-pbb-extra-2";
     let replyTo;
     if (typeof m.reply_to_message?.message_id === "number") {
       const mapped = telegramMessageMap.get(m.reply_to_message.message_id);
@@ -4247,6 +3842,7 @@ async function captureLiveStreamFrameViaFfmpeg(video) {
   }
   const rawUrl = video.videoUrl.trim();
   const dashMatch = rawUrl.match(/^\/api\/edge-fetch\/(1|2|3)\/manifest\.mpd(?:\?.*)?$/);
+  const isLive1 = /^\/api\/edge-fetch\/live1\/master\.m3u8(?:\?.*)?$/.test(rawUrl);
   let inputUrl;
   let loopbackHeaders;
   if (dashMatch) {
@@ -4254,6 +3850,17 @@ async function captureLiveStreamFrameViaFfmpeg(video) {
     loopbackHeaders = `Origin: http://127.0.0.1:${PORT}\r
 Referer: http://127.0.0.1:${PORT}/\r
 `;
+  } else if (isLive1) {
+    const resolved = await resolveServerLive1UpstreamMasterUrl();
+    if (!resolved.ok || !resolved.masterUrl) {
+      return null;
+    }
+    inputUrl = resolved.masterUrl;
+    if (isServerXAuthHost(inputUrl)) {
+      const xHdrs = buildXLiveKeyHeaders();
+      loopbackHeaders = Object.entries(xHdrs).map(([k, v]) => `${k}: ${v}\r
+`).join("");
+    }
   } else {
     try {
       const parsed = new URL(rawUrl);
@@ -4526,7 +4133,7 @@ function injectSocialMetaTags(html, req) {
         startSeconds = rawT;
       }
     }
-  } else if (rawPage === "home" || rawPage === "video" || rawPage === "live" || rawPage === "welcome") {
+  } else if (rawPage === "live" || rawPage === "welcome") {
     page = rawPage;
   }
   const meta = buildPageMetadata({
@@ -5136,6 +4743,313 @@ async function resolveDynamicHlsSource(sourceKey, forceRefresh = false) {
   })();
   return entry.refreshPromise;
 }
+var X_WEB_BEARER = "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+var xStreamResolveCache = /* @__PURE__ */ new Map();
+var xStreamResolveInFlight = /* @__PURE__ */ new Map();
+var cachedXGuestToken = null;
+var xGuestTokenInFlight = null;
+async function getSharedXGuestToken(baseHeaders) {
+  const now = Date.now();
+  if (cachedXGuestToken && now - cachedXGuestToken.fetchedAtMs < 10 * 6e4) {
+    return cachedXGuestToken.token;
+  }
+  if (xGuestTokenInFlight) {
+    return xGuestTokenInFlight;
+  }
+  xGuestTokenInFlight = (async () => {
+    try {
+      const gRes = await fetch("https://api.x.com/1.1/guest/activate.json", {
+        method: "POST",
+        headers: baseHeaders,
+        signal: AbortSignal.timeout(6e3)
+      });
+      if (!gRes.ok) return null;
+      const gData = await gRes.json();
+      if (typeof gData.guest_token !== "string" || !gData.guest_token) return null;
+      cachedXGuestToken = { token: gData.guest_token, fetchedAtMs: Date.now() };
+      return gData.guest_token;
+    } catch {
+      return null;
+    } finally {
+      xGuestTokenInFlight = null;
+    }
+  })();
+  return xGuestTokenInFlight;
+}
+function parseXStreamTarget(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "x.com" && host !== "www.x.com" && host !== "mobile.x.com" && host !== "twitter.com" && host !== "www.twitter.com" && host !== "mobile.twitter.com") {
+      return null;
+    }
+    const broadcastMatch = parsed.pathname.match(/^\/i\/broadcasts\/([A-Za-z0-9_-]+)/);
+    if (broadcastMatch?.[1]) {
+      return { type: "broadcast", broadcastId: broadcastMatch[1] };
+    }
+    const profileMatch = parsed.pathname.match(/^\/([A-Za-z0-9_]{1,15})(?:\/.*)?$/);
+    if (profileMatch?.[1] && !["i", "home", "explore", "search", "settings", "intent", "messages", "notifications"].includes(
+      profileMatch[1].toLowerCase()
+    )) {
+      return { type: "profile", handle: profileMatch[1] };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+async function resolveXBroadcastHlsUrl(candidateKey, headers) {
+  const keysToTry = candidateKey.startsWith("28_") ? [candidateKey, candidateKey.slice(3)] : [`28_${candidateKey}`, candidateKey];
+  for (const key of keysToTry) {
+    try {
+      const statusRes = await fetch(
+        `https://api.x.com/1.1/live_video_stream/status/${encodeURIComponent(key)}`,
+        { method: "GET", headers, signal: AbortSignal.timeout(7e3) }
+      );
+      if (statusRes.ok) {
+        const data = await statusRes.json();
+        const loc = typeof data?.source?.noRedirectPlaybackUrl === "string" && data.source.noRedirectPlaybackUrl.includes(".m3u8") ? data.source.noRedirectPlaybackUrl : typeof data?.source?.location === "string" && data.source.location.includes(".m3u8") ? data.source.location : "";
+        if (loc && data?.source?.status !== "ENDED") {
+          return loc;
+        }
+      }
+    } catch {
+    }
+  }
+  const rawBroadcastId = candidateKey.startsWith("28_") ? candidateKey.slice(3) : candidateKey;
+  if (rawBroadcastId) {
+    try {
+      const pRes = await fetch(
+        `https://proxsee.pscp.tv/api/v2/accessVideoPublic?broadcast_id=${encodeURIComponent(rawBroadcastId)}`,
+        { method: "GET", headers: { "User-Agent": DEFAULT_EDGE_UA }, signal: AbortSignal.timeout(7e3) }
+      );
+      if (pRes.ok) {
+        const pData = await pRes.json();
+        const pUrl = typeof pData.dynamic_hls_url === "string" ? pData.dynamic_hls_url : typeof pData.hls_url === "string" ? pData.hls_url : "";
+        if (pUrl && pData?.broadcast?.state !== "ENDED") {
+          return pUrl;
+        }
+      }
+    } catch {
+    }
+  }
+  return null;
+}
+async function resolveXLiveStreamSource(rawUrl, forceRefresh = false) {
+  const target = parseXStreamTarget(rawUrl);
+  if (!target) {
+    return { ok: false, status: 400, error: "Invalid X stream URL" };
+  }
+  const cacheKey = target.type === "profile" ? `p:${target.handle.toLowerCase()}` : `b:${target.broadcastId}`;
+  const now = Date.now();
+  const cached = xStreamResolveCache.get(cacheKey);
+  if (!forceRefresh && cached) {
+    const ttl = cached.result.ok ? 45e3 : 1e4;
+    if (now - cached.fetchedAtMs < ttl) {
+      return cached.result;
+    }
+  }
+  if (!forceRefresh) {
+    const inflight = xStreamResolveInFlight.get(cacheKey);
+    if (inflight) {
+      return inflight;
+    }
+  }
+  const workPromise = (async () => {
+    const authToken = (process.env.X_AUTH_TOKEN || "").trim();
+    const ct0 = (process.env.X_CT0 || "").trim();
+    const hasAuthCookies = Boolean(authToken && ct0);
+    const apiHeaders = {
+      Authorization: X_WEB_BEARER,
+      "User-Agent": DEFAULT_EDGE_UA
+    };
+    if (hasAuthCookies) {
+      apiHeaders.Cookie = `auth_token=${authToken}; ct0=${ct0}`;
+      apiHeaders["x-csrf-token"] = ct0;
+      apiHeaders["x-twitter-auth-type"] = "OAuth2Session";
+    } else {
+      const guestToken = await getSharedXGuestToken(apiHeaders);
+      if (!guestToken) {
+        const failRes = {
+          ok: false,
+          status: 502,
+          error: "Unable to initialize X guest session."
+        };
+        xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
+        return failRes;
+      }
+      apiHeaders["x-guest-token"] = guestToken;
+    }
+    if (target.type === "broadcast") {
+      const resolved = await resolveXBroadcastHlsUrl(target.broadcastId, apiHeaders);
+      const result = resolved ? { ok: true, status: 200, masterUrl: resolved } : { ok: false, status: 404, error: "X broadcast is offline or unavailable." };
+      xStreamResolveCache.set(cacheKey, { result, fetchedAtMs: Date.now() });
+      return result;
+    }
+    try {
+      const userVars = encodeURIComponent(
+        JSON.stringify({ screen_name: target.handle, withSafetyModeUserFields: true })
+      );
+      const userFeats = encodeURIComponent(
+        JSON.stringify({
+          hidden_profile_subscriptions_enabled: true,
+          rweb_tipjar_consumption_enabled: true,
+          responsive_web_graphql_exclude_directive_enabled: true,
+          verified_phone_label_enabled: false,
+          subscriptions_verification_info_is_identity_verified_enabled: true,
+          subscriptions_verification_info_verified_default_enabled: true,
+          highlights_tweets_tab_ui_enabled: true,
+          responsive_web_twitter_article_notes_tab_enabled: true,
+          subscriptions_feature_can_gift_premium: true,
+          creator_subscriptions_tweet_preview_api_enabled: true,
+          responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+          responsive_web_graphql_timeline_navigation_enabled: true
+        })
+      );
+      const uRes = await fetch(
+        `https://api.x.com/graphql/Yka-W8dz7RaEuQNkroPkYw/UserByScreenName?variables=${userVars}&features=${userFeats}`,
+        { method: "GET", headers: apiHeaders, signal: AbortSignal.timeout(7e3) }
+      );
+      if (!uRes.ok) {
+        const failRes = {
+          ok: false,
+          status: uRes.status === 404 ? 404 : 502,
+          error: `Unable to look up @${target.handle} on X.`
+        };
+        xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
+        return failRes;
+      }
+      const uJson = await uRes.json();
+      const userResult = uJson?.data?.user?.result;
+      const restId = typeof userResult?.rest_id === "string" ? userResult.rest_id : "";
+      const isProtected = Boolean(userResult?.legacy?.protected);
+      if (!restId) {
+        const failRes = {
+          ok: false,
+          status: 404,
+          error: `X account @${target.handle} was not found.`
+        };
+        xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
+        return failRes;
+      }
+      if (isProtected && !hasAuthCookies) {
+        const failRes = {
+          ok: false,
+          status: 403,
+          error: `Private X account (@${target.handle}): private streams cannot be fetched publicly without follower session credentials (X_AUTH_TOKEN & X_CT0).`
+        };
+        xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
+        return failRes;
+      }
+      const tweetVars = encodeURIComponent(
+        JSON.stringify({
+          userId: restId,
+          count: 20,
+          includePromotedContent: false,
+          withQuickPromoteEligibilityTweetFields: true,
+          withVoice: true,
+          withV2Timeline: true
+        })
+      );
+      const tweetFeats = encodeURIComponent(
+        JSON.stringify({
+          rweb_tipjar_consumption_enabled: true,
+          responsive_web_graphql_exclude_directive_enabled: true,
+          verified_phone_label_enabled: false,
+          creator_subscriptions_tweet_preview_api_enabled: true,
+          responsive_web_graphql_timeline_navigation_enabled: true,
+          responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+          c9s_tweet_anatomy_moderator_badge_enabled: true,
+          tweetypie_unmention_optimization_enabled: true,
+          responsive_web_edit_tweet_api_enabled: true,
+          graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
+          view_counts_everywhere_api_enabled: true,
+          longform_notetweets_consumption_enabled: true,
+          responsive_web_twitter_article_notes_tab_enabled: true,
+          tweet_awards_web_tipping_enabled: false,
+          freedom_of_speech_not_reach_fetch_enabled: true,
+          standardized_nudges_misinfo: true,
+          tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled: true,
+          rweb_video_timestamps_enabled: true,
+          longform_notetweets_rich_text_read_enabled: true,
+          longform_notetweets_inline_media_enabled: true,
+          responsive_web_enhance_cards_enabled: false,
+          articles_preview_enabled: true
+        })
+      );
+      const tRes = await fetch(
+        `https://api.x.com/graphql/V7H0Ap3_Hh2FyS75OCDO3Q/UserTweets?variables=${tweetVars}&features=${tweetFeats}`,
+        { method: "GET", headers: apiHeaders, signal: AbortSignal.timeout(8e3) }
+      );
+      if (!tRes.ok) {
+        const failRes = {
+          ok: false,
+          status: tRes.status === 401 || tRes.status === 403 ? 403 : 502,
+          error: tRes.status === 401 || tRes.status === 403 ? `X restricted access to @${target.handle}'s timeline.` : `Failed to fetch @${target.handle}'s timeline from X.`
+        };
+        xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
+        return failRes;
+      }
+      const timelineText = await tRes.text();
+      const directM3u8Match = timelineText.match(
+        /https?:\\?\/\\?\/[^\s"\\]*(?:pscp\.tv|video\.twimg\.com)[^\s"\\]*\.m3u8(?:\?[^\s"\\]*)?/i
+      );
+      if (directM3u8Match?.[0]) {
+        const resolvedUrl = directM3u8Match[0].replace(/\\\//g, "/");
+        const okRes = { ok: true, status: 200, masterUrl: resolvedUrl };
+        xStreamResolveCache.set(cacheKey, { result: okRes, fetchedAtMs: Date.now() });
+        return okRes;
+      }
+      const candidateIds = [];
+      const seenIds = /* @__PURE__ */ new Set();
+      const addCandidate = (id) => {
+        if (id && !seenIds.has(id)) {
+          seenIds.add(id);
+          candidateIds.push(id);
+        }
+      };
+      for (const m of timelineText.matchAll(/"media_key":"(28_[A-Za-z0-9_-]+)"/g)) {
+        addCandidate(m[1]);
+      }
+      for (const m of timelineText.matchAll(/"broadcast_id":"([A-Za-z0-9_-]+)"/g)) {
+        addCandidate(m[1]);
+      }
+      for (const m of timelineText.matchAll(/(?:x\.com\/i\/broadcasts|pscp\.tv\/w)\/([A-Za-z0-9_-]+)/g)) {
+        addCandidate(m[1]);
+      }
+      for (const candidate of candidateIds.slice(0, 4)) {
+        const hlsUrl = await resolveXBroadcastHlsUrl(candidate, apiHeaders);
+        if (hlsUrl) {
+          const okRes = { ok: true, status: 200, masterUrl: hlsUrl };
+          xStreamResolveCache.set(cacheKey, { result: okRes, fetchedAtMs: Date.now() });
+          return okRes;
+        }
+      }
+      const offlineRes = {
+        ok: false,
+        status: 404,
+        error: hasAuthCookies ? `No active live stream found on @${target.handle}.` : `No active public live stream found on @${target.handle} (X limits unauthenticated guest timelines; configure X_AUTH_TOKEN & X_CT0 for live/private follower feeds).`
+      };
+      xStreamResolveCache.set(cacheKey, { result: offlineRes, fetchedAtMs: Date.now() });
+      return offlineRes;
+    } catch {
+      const errRes = {
+        ok: false,
+        status: 502,
+        error: `Failed to resolve live stream from @${target.handle}.`
+      };
+      xStreamResolveCache.set(cacheKey, { result: errRes, fetchedAtMs: Date.now() });
+      return errRes;
+    }
+  })();
+  xStreamResolveInFlight.set(cacheKey, workPromise);
+  try {
+    return await workPromise;
+  } finally {
+    xStreamResolveInFlight.delete(cacheKey);
+  }
+}
 var serverStreamSessions = /* @__PURE__ */ new Map();
 function signServerStreamToken(sid, kind, resourceKey, exp) {
   return crypto2.createHmac("sha256", SERVER_STREAM_SECRET).update(`${sid}|${kind}|${resourceKey}|${exp}`).digest("base64url").slice(0, 22);
@@ -5169,7 +5083,7 @@ function isAllowedUpstreamStreamUrl(rawUrl) {
   if (/^\/api\/edge-fetch\/(1|2|3)\/manifest\.mpd(?:\?.*)?$/.test(trimmed)) {
     return true;
   }
-  if (/^\/api\/edge-fetch\/hls2\/master\.m3u8(?:\?.*)?$/.test(trimmed)) {
+  if (/^\/api\/edge-fetch\/(?:hls2|live1)\/master\.m3u8(?:\?.*)?$/.test(trimmed)) {
     return true;
   }
   try {
@@ -5248,7 +5162,7 @@ function assertInternalPlayerRequest(req, allowNativeMediaPlayer = false, allowS
   if (allowSignedOpaqueClient && !secSite && !originHeader && !referer) {
     return true;
   }
-  if (allowNativeMediaPlayer && !secSite && !referer && (ua.includes("applecoremedia/") || secDest === "video" || secDest === "audio")) {
+  if (allowNativeMediaPlayer && !secSite && (ua.includes("applecoremedia/") || ua.includes("avfoundation") || ua.includes("stagefright") || ua.includes("exoplayer") || !referer && (secDest === "video" || secDest === "audio"))) {
     return true;
   }
   return false;
@@ -5278,6 +5192,318 @@ function isHlsPlaylistUri(url) {
   const clean = url.split("#")[0].split("?")[0].trim().toLowerCase();
   return clean.endsWith(".m3u8");
 }
+function isOriginRestrictedHlsHost(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    const h = parsed.hostname.toLowerCase();
+    return h === "pscp.tv" || h.endsWith(".pscp.tv");
+  } catch {
+    return false;
+  }
+}
+function cleanServerConfiguredUrl(raw) {
+  let s = raw.trim().replace(/^['"`]+|['"`]+$/g, "").trim();
+  const mdLinkMatch = s.match(/^\[[^\]]*\]\((https?:\/\/[^\s)]+)\)$/i);
+  if (mdLinkMatch?.[1]) {
+    s = mdLinkMatch[1].trim();
+  } else {
+    const bracketedUrl = s.match(/^\[(https?:\/\/[^\]]+)\]$/i);
+    if (bracketedUrl?.[1]) {
+      s = bracketedUrl[1].trim();
+    } else if (s.startsWith("[") && /https?:\/\//i.test(s)) {
+      const firstHttps = s.match(/https?:\/\/[^\s\])'"]+/i);
+      if (firstHttps?.[0]) {
+        s = firstHttps[0].trim();
+      }
+    }
+  }
+  return s;
+}
+function getServerConfiguredLiveM3u8Source() {
+  const candidates = [
+    process.env.LIVE_STREAM_M3U8_URL,
+    process.env.STREAM_M3U8_URL,
+    process.env.M3U8_URL,
+    process.env.LIVE_M3U8_URL,
+    process.env.STREAM_HLS_URL,
+    process.env.STREAM_HLS_1_URL,
+    process.env.PBB_EXTRA_M3U8_URL
+  ];
+  for (const val of candidates) {
+    if (typeof val === "string" && val.trim()) {
+      const cleaned = cleanServerConfiguredUrl(val);
+      if (cleaned) return cleaned;
+    }
+  }
+  return "";
+}
+function isServerXAuthHost(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    const h = parsed.hostname.toLowerCase();
+    return h === "x.com" || h === "www.x.com" || h === "twitter.com" || h === "www.twitter.com" || h === "api.x.com" || h === "api.twitter.com";
+  } catch {
+    return false;
+  }
+}
+async function resolveServerLive1UpstreamMasterUrl() {
+  const configured = getServerConfiguredLiveM3u8Source();
+  if (!configured) {
+    return {
+      ok: false,
+      status: 404,
+      error: "Live stream is currently offline or not configured."
+    };
+  }
+  if (parseXStreamTarget(configured)) {
+    return resolveXLiveStreamSource(configured, false);
+  }
+  try {
+    const parsed = new URL(configured);
+    if (parsed.protocol !== "https:" || isDisallowedHostname(parsed.hostname)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Configured live stream URL is invalid."
+      };
+    }
+    return { ok: true, status: 200, masterUrl: configured };
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      error: "Configured live stream URL is invalid."
+    };
+  }
+}
+function sealServerUrlToken(rawUrl, sid) {
+  const key = crypto2.createHash("sha256").update(`${SERVER_STREAM_SECRET}|url-seal|${sid}`).digest();
+  const nonce = crypto2.randomBytes(8);
+  const plain = Buffer.from(rawUrl, "utf8");
+  const masked = Buffer.allocUnsafe(plain.length);
+  let offset = 0;
+  let counter = 0;
+  while (offset < plain.length) {
+    const block = crypto2.createHmac("sha256", key).update(Buffer.concat([nonce, Buffer.from([counter & 255])])).digest();
+    const chunkLen = Math.min(block.length, plain.length - offset);
+    for (let i = 0; i < chunkLen; i += 1) {
+      masked[offset + i] = plain[offset + i] ^ block[i];
+    }
+    offset += chunkLen;
+    counter += 1;
+  }
+  return `s1.${Buffer.concat([nonce, masked]).toString("base64url")}`;
+}
+function unsealServerUrlToken(token, sid) {
+  if (!token.startsWith("s1.")) {
+    return Buffer.from(token, "base64url").toString("utf8");
+  }
+  const raw = Buffer.from(token.slice(3), "base64url");
+  if (raw.length < 10) {
+    throw new Error("Invalid sealed URL token");
+  }
+  const nonce = raw.subarray(0, 8);
+  const masked = raw.subarray(8);
+  const key = crypto2.createHash("sha256").update(`${SERVER_STREAM_SECRET}|url-seal|${sid}`).digest();
+  const plain = Buffer.allocUnsafe(masked.length);
+  let offset = 0;
+  let counter = 0;
+  while (offset < masked.length) {
+    const block = crypto2.createHmac("sha256", key).update(Buffer.concat([nonce, Buffer.from([counter & 255])])).digest();
+    const chunkLen = Math.min(block.length, masked.length - offset);
+    for (let i = 0; i < chunkLen; i += 1) {
+      plain[offset + i] = masked[offset + i] ^ block[i];
+    }
+    offset += chunkLen;
+    counter += 1;
+  }
+  return plain.toString("utf8");
+}
+function isXLiveVideoKeyUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    return isServerXAuthHost(rawUrl) && (parsed.pathname.startsWith("/i/live_video_stream/key") || parsed.pathname.startsWith("/1.1/live_video_stream/key"));
+  } catch {
+    return false;
+  }
+}
+function buildXLiveKeyHeaders() {
+  const headers = {
+    "User-Agent": DEFAULT_EDGE_UA,
+    Origin: "https://x.com",
+    Referer: "https://x.com/"
+  };
+  const authToken = (process.env.X_AUTH_TOKEN || "").trim();
+  const ct0 = (process.env.X_CT0 || "").trim();
+  if (authToken && ct0) {
+    headers.authorization = X_WEB_BEARER;
+    headers["x-csrf-token"] = ct0;
+    headers["x-twitter-auth-type"] = "OAuth2Session";
+    headers["x-twitter-active-user"] = "yes";
+    headers.cookie = `auth_token=${authToken}; ct0=${ct0}`;
+  }
+  return headers;
+}
+var SERVER_MAX_LIVE_MEDIA_SEGMENTS = 450;
+function isServerSegmentScopedTag(trimmedTag) {
+  return trimmedTag.startsWith("#EXTINF:") || trimmedTag.startsWith("#EXT-X-BYTERANGE:") || trimmedTag === "#EXT-X-DISCONTINUITY" || trimmedTag.startsWith("#EXT-X-KEY:") || trimmedTag.startsWith("#EXT-X-MAP:") || trimmedTag.startsWith("#EXT-X-PROGRAM-DATE-TIME:") || trimmedTag.startsWith("#EXT-X-DATERANGE:") || trimmedTag === "#EXT-X-GAP" || trimmedTag.startsWith("#EXT-X-BITRATE:");
+}
+function trimServerLiveMediaPlaylist(playlistText, maxSegments = SERVER_MAX_LIVE_MEDIA_SEGMENTS) {
+  if (/#EXT-X-STREAM-INF/i.test(playlistText) || !/#EXTINF:/i.test(playlistText)) {
+    return playlistText;
+  }
+  const isCompletedOrVod = /#EXT-X-ENDLIST/i.test(playlistText) || /#EXT-X-PLAYLIST-TYPE\s*:\s*VOD/i.test(playlistText);
+  const lines = playlistText.split(/\r?\n/);
+  let firstSegIdx = -1;
+  let totalSegments = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const t = lines[i].trim();
+    if (!t) continue;
+    if (t.charCodeAt(0) === 35) {
+      if (firstSegIdx < 0 && isServerSegmentScopedTag(t)) {
+        firstSegIdx = i;
+      }
+    } else {
+      if (firstSegIdx < 0) firstSegIdx = i;
+      totalSegments += 1;
+    }
+  }
+  if (totalSegments === 0 || firstSegIdx < 0) {
+    return playlistText;
+  }
+  const dropCount = !isCompletedOrVod && totalSegments > maxSegments ? totalSegments - maxSegments : 0;
+  let activeKeyLine = "";
+  let activeMapLine = "";
+  let droppedDiscontinuities = 0;
+  let keepStartIdx = firstSegIdx;
+  if (dropCount > 0) {
+    let seenSegs = 0;
+    for (let i = firstSegIdx; i < lines.length; i += 1) {
+      const t = lines[i].trim();
+      if (!t) continue;
+      if (t.charCodeAt(0) === 35) {
+        if (t === "#EXT-X-DISCONTINUITY") {
+          droppedDiscontinuities += 1;
+        } else if (t.startsWith("#EXT-X-KEY:")) {
+          activeKeyLine = lines[i];
+        } else if (t.startsWith("#EXT-X-MAP:")) {
+          activeMapLine = lines[i];
+        }
+      } else {
+        seenSegs += 1;
+        if (seenSegs === dropCount) {
+          keepStartIdx = i + 1;
+          break;
+        }
+      }
+    }
+  }
+  const out = [];
+  let origMediaSeq = 0;
+  let hasMediaSeqTag = false;
+  let origDiscSeq = 0;
+  let hasDiscSeqTag = false;
+  for (let i = 0; i < firstSegIdx; i += 1) {
+    const rawLine = lines[i];
+    const t = rawLine.trim();
+    if (!t) continue;
+    if (t.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+      hasMediaSeqTag = true;
+      const n = Number.parseInt(t.slice("#EXT-X-MEDIA-SEQUENCE:".length), 10);
+      origMediaSeq = Number.isFinite(n) && n >= 0 ? n : 0;
+      out.push(dropCount > 0 ? `#EXT-X-MEDIA-SEQUENCE:${origMediaSeq + dropCount}` : rawLine);
+    } else if (t.startsWith("#EXT-X-DISCONTINUITY-SEQUENCE:")) {
+      hasDiscSeqTag = true;
+      const n = Number.parseInt(t.slice("#EXT-X-DISCONTINUITY-SEQUENCE:".length), 10);
+      origDiscSeq = Number.isFinite(n) && n >= 0 ? n : 0;
+      out.push(
+        droppedDiscontinuities > 0 ? `#EXT-X-DISCONTINUITY-SEQUENCE:${origDiscSeq + droppedDiscontinuities}` : rawLine
+      );
+    } else if (dropCount > 0 && /^#EXT-X-PLAYLIST-TYPE\s*:\s*EVENT$/i.test(t)) {
+      continue;
+    } else {
+      out.push(rawLine);
+    }
+  }
+  if (dropCount > 0 && !hasMediaSeqTag) {
+    out.push(`#EXT-X-MEDIA-SEQUENCE:${origMediaSeq + dropCount}`);
+  }
+  if (droppedDiscontinuities > 0 && !hasDiscSeqTag) {
+    out.push(`#EXT-X-DISCONTINUITY-SEQUENCE:${origDiscSeq + droppedDiscontinuities}`);
+  }
+  let firstKeptSegHasKey = false;
+  let firstKeptSegHasMap = false;
+  if (dropCount > 0) {
+    for (let i = keepStartIdx; i < lines.length; i += 1) {
+      const t = lines[i].trim();
+      if (!t) continue;
+      if (t.charCodeAt(0) !== 35) break;
+      if (t.startsWith("#EXT-X-KEY:")) firstKeptSegHasKey = true;
+      else if (t.startsWith("#EXT-X-MAP:")) firstKeptSegHasMap = true;
+    }
+  }
+  let lastEmittedKey = "";
+  let lastEmittedMap = "";
+  if (dropCount > 0) {
+    if (!firstKeptSegHasKey && activeKeyLine && !/METHOD\s*=\s*NONE/i.test(activeKeyLine)) {
+      out.push(activeKeyLine);
+      lastEmittedKey = activeKeyLine.trim();
+    }
+    if (!firstKeptSegHasMap && activeMapLine) {
+      out.push(activeMapLine);
+      lastEmittedMap = activeMapLine.trim();
+    }
+  }
+  for (let i = keepStartIdx; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+    const t = rawLine.trim();
+    if (!t) continue;
+    if (t.charCodeAt(0) === 35) {
+      if (t.startsWith("#EXT-X-KEY:") && !/KEYFORMAT=/i.test(t)) {
+        if (t === lastEmittedKey) continue;
+        lastEmittedKey = t;
+      } else if (t.startsWith("#EXT-X-MAP:")) {
+        if (t === lastEmittedMap) continue;
+        lastEmittedMap = t;
+      }
+    }
+    out.push(rawLine);
+  }
+  return out.join("\n");
+}
+function mintServerHlsSegmentUrl(session, realUrl, sealedDirCache) {
+  const bucketedExp = Math.ceil((Date.now() + 6 * 36e5) / 36e5) * 36e5;
+  const segExp = Math.max(session.exp, bucketedExp);
+  const sealTokens = session.sid.startsWith("live1_");
+  if (sealTokens && sealedDirCache && !realUrl.includes("?")) {
+    const lastSlash = realUrl.lastIndexOf("/");
+    if (lastSlash > 8) {
+      const baseUrl = realUrl.slice(0, lastSlash + 1);
+      const relPath = realUrl.slice(lastSlash + 1);
+      if (/^[A-Za-z0-9][A-Za-z0-9._/-]{0,220}$/.test(relPath) && !relPath.includes("..") && !relPath.startsWith("/") && !isHlsPlaylistUri(relPath)) {
+        let suffix = sealedDirCache.get(baseUrl);
+        if (!suffix) {
+          const sealedDir = sealServerUrlToken(baseUrl, session.sid);
+          const sig2 = signServerStreamToken(
+            session.sid,
+            "hls",
+            `segdir|${sealedDir}`,
+            segExp
+          );
+          suffix = `&d=${encodeURIComponent(sealedDir)}&exp=${segExp}&sig=${sig2}`;
+          sealedDirCache.set(baseUrl, suffix);
+        }
+        return `/api/s/hls/${session.sid}/seg?r=${encodeURIComponent(relPath)}${suffix}`;
+      }
+    }
+  }
+  const encodedU = sealTokens ? sealServerUrlToken(realUrl, session.sid) : Buffer.from(realUrl, "utf8").toString("base64url");
+  const sig = signServerStreamToken(session.sid, "hls", `seg|${encodedU}`, segExp);
+  return `/api/s/hls/${session.sid}/seg?u=${encodeURIComponent(encodedU)}&exp=${segExp}&sig=${sig}`;
+}
 function mintServerChildPlaylistUrl(session, realUrl, variantKey) {
   for (const [existingChildId, child] of session.childUrls.entries()) {
     if (variantKey && child.variantKey === variantKey || child.realUrl === realUrl) {
@@ -5301,7 +5527,10 @@ function mintServerChildPlaylistUrl(session, realUrl, variantKey) {
 }
 function rewriteServerHlsManifest(manifestText, basePlaylistUrl, session, options) {
   const stripEndList = Boolean(options?.stripEndList);
-  const lines = manifestText.split(/\r?\n/);
+  const preprocessedManifest = trimServerLiveMediaPlaylist(manifestText);
+  const shouldProxyMediaSegments = Boolean(session.isManagedLive1) || session.sid.startsWith("live1_") || isOriginRestrictedHlsHost(basePlaylistUrl) || isOriginRestrictedHlsHost(session.originalUrl);
+  const sealedBaseCache = /* @__PURE__ */ new Map();
+  const lines = preprocessedManifest.split(/\r?\n/);
   const output = [];
   const usedVariantKeys = /* @__PURE__ */ new Set();
   const allocVariantKey = (rawKey) => {
@@ -5344,6 +5573,9 @@ function rewriteServerHlsManifest(manifestText, basePlaylistUrl, session, option
             const mediaKey = trimmed.startsWith("#EXT-X-MEDIA") ? allocVariantKey(buildHlsMediaVariantKey(trimmed, mediaIdx++)) : void 0;
             return `URI="${mintServerChildPlaylistUrl(session, abs, mediaKey)}"`;
           }
+          if ((shouldProxyMediaSegments || isXLiveVideoKeyUrl(abs)) && isAllowedUpstreamStreamUrl(abs)) {
+            return `URI="${mintServerHlsSegmentUrl(session, abs)}"`;
+          }
           return `URI="${abs}"`;
         });
         output.push(rewrittenTag);
@@ -5359,6 +5591,8 @@ function rewriteServerHlsManifest(manifestText, basePlaylistUrl, session, option
     pendingVariantKey = void 0;
     if (shouldVirtualizePlaylist && isAllowedUpstreamStreamUrl(absUrl)) {
       output.push(mintServerChildPlaylistUrl(session, absUrl, variantKey));
+    } else if (shouldProxyMediaSegments && isAllowedUpstreamStreamUrl(absUrl)) {
+      output.push(mintServerHlsSegmentUrl(session, absUrl, sealedBaseCache));
     } else {
       output.push(absUrl);
     }
@@ -5571,28 +5805,106 @@ async function startServer() {
     }
     const edgeMatch = rawUrl.match(/^\/api\/edge-fetch\/(1|2|3)\/manifest\.mpd(?:\?.*)?$/);
     const hlsSourceMatch = rawUrl.match(/^\/api\/edge-fetch\/(hls2)\/master\.m3u8(?:\?.*)?$/);
+    const live1Match = rawUrl.match(/^\/api\/edge-fetch\/(live1)\/master\.m3u8(?:\?.*)?$/);
+    const xTarget = parseXStreamTarget(rawUrl);
     const camId = edgeMatch ? edgeMatch[1] : void 0;
     const hlsSourceKey = hlsSourceMatch ? hlsSourceMatch[1] : void 0;
+    const isManagedLive1 = Boolean(live1Match);
     if (camId && resync) {
       LIVE_SPECS[camId].needsResync = true;
       LIVE_SPECS[camId].verifiedAtMs = 0;
     }
-    const sid = camId ? `c${camId}_${crypto2.randomBytes(7).toString("hex")}` : hlsSourceKey ? `${hlsSourceKey}_${crypto2.randomBytes(7).toString("hex")}` : crypto2.randomBytes(8).toString("hex");
+    let resolvedOriginalUrl = rawUrl;
+    if (isManagedLive1) {
+      const live1Resolved = await resolveServerLive1UpstreamMasterUrl();
+      if (!live1Resolved.ok || !live1Resolved.masterUrl) {
+        res.setHeader("Cache-Control", "no-store");
+        res.status(live1Resolved.status || 404).json({
+          error: live1Resolved.error || "Live stream is currently offline or not configured."
+        });
+        return;
+      }
+      resolvedOriginalUrl = live1Resolved.masterUrl;
+    } else if (xTarget) {
+      const xResolved = await resolveXLiveStreamSource(rawUrl, resync);
+      if (!xResolved.ok || !xResolved.masterUrl) {
+        res.setHeader("Cache-Control", "no-store");
+        res.status(xResolved.status || 404).json({
+          error: xResolved.error || "Live stream is currently offline or private"
+        });
+        return;
+      }
+      resolvedOriginalUrl = xResolved.masterUrl;
+    }
+    let probedMasterText;
+    let probedMasterFinalUrl;
+    let probedMasterAtMs;
+    if (requestedKind === "hls" && (isManagedLive1 || isOriginRestrictedHlsHost(resolvedOriginalUrl))) {
+      try {
+        const probeRes = await fetch(resolvedOriginalUrl, {
+          method: "GET",
+          headers: isServerXAuthHost(resolvedOriginalUrl) ? buildXLiveKeyHeaders() : { "User-Agent": DEFAULT_EDGE_UA },
+          signal: AbortSignal.timeout(8e3)
+        });
+        if (!probeRes.ok) {
+          if (probeRes.status === 401 || probeRes.status === 403 || probeRes.status === 404 || probeRes.status === 410) {
+            res.setHeader("Cache-Control", "no-store");
+            res.status(probeRes.status === 401 || probeRes.status === 403 ? 403 : 404).json({
+              error: probeRes.status === 401 || probeRes.status === 403 ? "Stream access was denied by upstream host." : "Live stream is currently offline or expired."
+            });
+            return;
+          }
+        } else {
+          const probeText = await probeRes.text();
+          if (probeText.includes("#EXTM3U")) {
+            probedMasterText = probeText;
+            probedMasterFinalUrl = probeRes.url || resolvedOriginalUrl;
+            probedMasterAtMs = Date.now();
+          }
+          const keyMatch = probeText.match(/#EXT-X-KEY:[^\n]*URI="([^"]+)"/i);
+          if (keyMatch?.[1]) {
+            const keyUrl = resolveUpstreamUri(keyMatch[1], probeRes.url || resolvedOriginalUrl);
+            if (isXLiveVideoKeyUrl(keyUrl)) {
+              const keyRes = await fetch(keyUrl, {
+                method: "GET",
+                headers: buildXLiveKeyHeaders(),
+                signal: AbortSignal.timeout(8e3)
+              });
+              if (keyRes.status === 401 || keyRes.status === 403) {
+                res.setHeader("Cache-Control", "no-store");
+                res.status(403).json({
+                  error: "This private stream is AES-128 encrypted and X denied key access (403). Configure X_AUTH_TOKEN and X_CT0 from an authorized follower account on the server to decrypt it."
+                });
+                return;
+              }
+            }
+          }
+        }
+      } catch {
+      }
+    }
+    const sid = camId ? `c${camId}_${crypto2.randomBytes(7).toString("hex")}` : isManagedLive1 ? `live1_${crypto2.randomBytes(6).toString("hex")}` : hlsSourceKey ? `${hlsSourceKey}_${crypto2.randomBytes(7).toString("hex")}` : crypto2.randomBytes(8).toString("hex");
     const now = Date.now();
-    const exp = now + STREAM_SESSION_TTL_MS;
+    const exp = now + (isManagedLive1 ? 6 * 36e5 : STREAM_SESSION_TTL_MS);
     const rootFile = requestedKind === "dash" ? "manifest.mpd" : "master.m3u8";
     const sig = signServerStreamToken(sid, requestedKind, rootFile, exp);
     serverStreamSessions.set(sid, {
       sid,
       kind: requestedKind,
-      originalUrl: rawUrl,
+      originalUrl: resolvedOriginalUrl,
       camId,
       hlsSourceKey,
-      isLive: isLive || requestedKind === "dash",
+      isManagedLive1,
+      isLive: isLive || requestedKind === "dash" || isManagedLive1,
       exp,
       manifestReadCount: 0,
       lastActivityAt: now,
-      childUrls: /* @__PURE__ */ new Map()
+      childUrls: /* @__PURE__ */ new Map(),
+      ...probedMasterText ? {
+        cachedMasterText: probedMasterText,
+        cachedMasterFinalUrl: probedMasterFinalUrl,
+        cachedMasterAtMs: probedMasterAtMs
+      } : {}
     });
     let directMasterManifest;
     let isEventPlayback = false;
@@ -5787,6 +6099,22 @@ async function startServer() {
           childUrls: /* @__PURE__ */ new Map()
         };
         serverStreamSessions.set(sid, session);
+      } else if (/^live1_[0-9a-f]{10,20}$/.test(sid)) {
+        const live1Resolved = await resolveServerLive1UpstreamMasterUrl();
+        if (live1Resolved.ok && live1Resolved.masterUrl) {
+          session = {
+            sid,
+            kind: "hls",
+            originalUrl: live1Resolved.masterUrl,
+            isManagedLive1: true,
+            isLive: true,
+            exp: now + 6 * 36e5,
+            manifestReadCount: 0,
+            lastActivityAt: now,
+            childUrls: /* @__PURE__ */ new Map()
+          };
+          serverStreamSessions.set(sid, session);
+        }
       }
     }
     if (!session || session.kind !== "hls") {
@@ -5802,7 +6130,7 @@ async function startServer() {
     }
     session.manifestReadCount += 1;
     session.lastActivityAt = now;
-    session.exp = now + STREAM_SESSION_TTL_MS;
+    session.exp = now + (session.isManagedLive1 ? 6 * 36e5 : STREAM_SESSION_TTL_MS);
     try {
       if (session.hlsSourceKey) {
         const forceRefresh = req.query.refresh === "1";
@@ -5822,9 +6150,54 @@ async function startServer() {
         res.status(200).send(rewritten2);
         return;
       }
-      const upstreamRes = await fetch(session.originalUrl, {
+      const hlsSkip = typeof req.query._HLS_skip === "string" ? req.query._HLS_skip.trim() : "";
+      const hlsMsn = typeof req.query._HLS_msn === "string" ? req.query._HLS_msn.trim() : "";
+      const hlsPart = typeof req.query._HLS_part === "string" ? req.query._HLS_part.trim() : "";
+      const hasHlsDirectives = Boolean(hlsSkip || hlsMsn || hlsPart);
+      const forceMasterRefresh = req.query.refresh === "1";
+      if (!hasHlsDirectives && !forceMasterRefresh && session.cachedMasterText && session.cachedMasterFinalUrl && session.cachedMasterAtMs && now - session.cachedMasterAtMs < 2e4) {
+        const rewritten2 = rewriteServerHlsManifest(
+          session.cachedMasterText,
+          session.cachedMasterFinalUrl,
+          session
+        );
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+        res.status(200).send(rewritten2);
+        return;
+      }
+      let upstreamMasterUrl = session.originalUrl;
+      if (session.isManagedLive1) {
+        const refreshedLive1 = await resolveServerLive1UpstreamMasterUrl();
+        if (refreshedLive1.ok && refreshedLive1.masterUrl) {
+          upstreamMasterUrl = refreshedLive1.masterUrl;
+          session.originalUrl = upstreamMasterUrl;
+        }
+      }
+      try {
+        const masterUrlObj = new URL(upstreamMasterUrl);
+        if (hlsSkip && /^(?:YES|NO|v2)$/i.test(hlsSkip)) {
+          masterUrlObj.searchParams.set("_HLS_skip", hlsSkip);
+        } else {
+          masterUrlObj.searchParams.delete("_HLS_skip");
+        }
+        if (hlsMsn && /^\d+$/.test(hlsMsn)) {
+          masterUrlObj.searchParams.set("_HLS_msn", hlsMsn);
+        } else {
+          masterUrlObj.searchParams.delete("_HLS_msn");
+        }
+        if (hlsPart && /^\d+$/.test(hlsPart)) {
+          masterUrlObj.searchParams.set("_HLS_part", hlsPart);
+        } else {
+          masterUrlObj.searchParams.delete("_HLS_part");
+        }
+        upstreamMasterUrl = masterUrlObj.toString();
+      } catch {
+        upstreamMasterUrl = session.originalUrl;
+      }
+      const upstreamRes = await fetch(upstreamMasterUrl, {
         method: "GET",
-        headers: { "User-Agent": DEFAULT_EDGE_UA },
+        headers: isServerXAuthHost(upstreamMasterUrl) ? buildXLiveKeyHeaders() : { "User-Agent": DEFAULT_EDGE_UA },
         signal: AbortSignal.timeout(1e4)
       });
       if (!upstreamRes.ok) {
@@ -5832,9 +6205,15 @@ async function startServer() {
         return;
       }
       const rawText = await upstreamRes.text();
+      const finalMasterUrl = upstreamRes.url || upstreamMasterUrl;
+      if (!hasHlsDirectives && rawText.includes("#EXTM3U")) {
+        session.cachedMasterText = rawText;
+        session.cachedMasterFinalUrl = finalMasterUrl;
+        session.cachedMasterAtMs = Date.now();
+      }
       const rewritten = rewriteServerHlsManifest(
         rawText,
-        upstreamRes.url || session.originalUrl,
+        finalMasterUrl,
         session
       );
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
@@ -5898,13 +6277,33 @@ async function startServer() {
           }
         }
       }
+      const upstreamChildUrlObj = new URL(targetUrl);
+      const hlsSkip = typeof req.query._HLS_skip === "string" ? req.query._HLS_skip.trim() : "";
+      const hlsMsn = typeof req.query._HLS_msn === "string" ? req.query._HLS_msn.trim() : "";
+      const hlsPart = typeof req.query._HLS_part === "string" ? req.query._HLS_part.trim() : "";
+      if (hlsSkip && /^(?:YES|NO|v2)$/i.test(hlsSkip)) {
+        upstreamChildUrlObj.searchParams.set("_HLS_skip", hlsSkip);
+      } else {
+        upstreamChildUrlObj.searchParams.delete("_HLS_skip");
+      }
+      if (hlsMsn && /^\d+$/.test(hlsMsn)) {
+        upstreamChildUrlObj.searchParams.set("_HLS_msn", hlsMsn);
+      } else {
+        upstreamChildUrlObj.searchParams.delete("_HLS_msn");
+      }
+      if (hlsPart && /^\d+$/.test(hlsPart)) {
+        upstreamChildUrlObj.searchParams.set("_HLS_part", hlsPart);
+      } else {
+        upstreamChildUrlObj.searchParams.delete("_HLS_part");
+      }
+      targetUrl = upstreamChildUrlObj.toString();
       const isEventUrl = targetUrl.includes("stream.kick.com");
       const kickOrigin = isEventUrl ? "https://kick.com" : "https://player.kick.com";
       const fetchHeaders = isDynamic ? {
         "User-Agent": DEFAULT_EDGE_UA,
         Origin: kickOrigin,
         Referer: `${kickOrigin}/`
-      } : { "User-Agent": DEFAULT_EDGE_UA };
+      } : isServerXAuthHost(targetUrl) ? buildXLiveKeyHeaders() : { "User-Agent": DEFAULT_EDGE_UA };
       let upstreamRes = await fetch(targetUrl, {
         method: "GET",
         headers: fetchHeaders,
@@ -5946,6 +6345,197 @@ async function startServer() {
       res.status(200).send(rewritten);
     } catch {
       res.status(502).json({ error: "Upstream playlist error" });
+    }
+  });
+  app.get("/api/s/hls/:sid/seg", async (req, res) => {
+    if (!assertInternalPlayerRequest(req, true, true)) {
+      res.status(403).json({ error: "Direct link access is disabled" });
+      return;
+    }
+    const sid = String(req.params.sid || "");
+    const encodedD = typeof req.query.d === "string" ? req.query.d.trim() : "";
+    const encodedB = typeof req.query.b === "string" ? req.query.b.trim() : "";
+    const relR = typeof req.query.r === "string" ? req.query.r.trim() : "";
+    const encodedU = typeof req.query.u === "string" ? req.query.u.trim() : "";
+    const exp = Number(req.query.exp || "0");
+    const sig = typeof req.query.sig === "string" ? req.query.sig.trim() : "";
+    const now = Date.now();
+    if (!sid || !sig || !Number.isFinite(exp) || !encodedU && !((encodedD || encodedB) && relR)) {
+      res.status(400).json({ error: "Invalid segment request" });
+      return;
+    }
+    const session = serverStreamSessions.get(sid);
+    let realUrl = "";
+    if (encodedD && relR) {
+      const expectedSig = signServerStreamToken(sid, "hls", `segdir|${encodedD}`, exp);
+      if (!constantTimeTokenEqual(sig, expectedSig)) {
+        res.status(403).json({ error: "Invalid segment signature" });
+        return;
+      }
+      if (now > exp && (!session || session.kind !== "hls" || !session.isLive)) {
+        res.setHeader("X-Stream-Reauth", "1");
+        res.status(403).json({ error: "Segment link expired" });
+        return;
+      }
+      if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,220}$/.test(relR) || relR.includes("..") || relR.startsWith("/") || isHlsPlaylistUri(relR)) {
+        res.status(400).json({ error: "Invalid segment path" });
+        return;
+      }
+      try {
+        const baseUrl = unsealServerUrlToken(encodedD, sid);
+        const baseObj = new URL(baseUrl);
+        const resolvedObj = new URL(relR, baseObj);
+        if (resolvedObj.origin !== baseObj.origin || resolvedObj.protocol !== "https:" || !resolvedObj.pathname.startsWith(baseObj.pathname)) {
+          res.status(403).json({ error: "Forbidden segment path" });
+          return;
+        }
+        realUrl = resolvedObj.toString();
+      } catch {
+        res.status(400).json({ error: "Invalid segment reference" });
+        return;
+      }
+    } else if (encodedB && relR) {
+      const expectedSig = signServerStreamToken(sid, "hls", `seg|${encodedB}|${relR}`, exp);
+      if (!constantTimeTokenEqual(sig, expectedSig)) {
+        res.status(403).json({ error: "Invalid segment signature" });
+        return;
+      }
+      if (now > exp && (!session || session.kind !== "hls" || !session.isLive)) {
+        res.setHeader("X-Stream-Reauth", "1");
+        res.status(403).json({ error: "Segment link expired" });
+        return;
+      }
+      if (relR.startsWith("/") || relR.includes("..") || relR.includes("\\") || /^[a-zA-Z]+:/.test(relR)) {
+        res.status(400).json({ error: "Invalid segment path" });
+        return;
+      }
+      try {
+        const baseUrl = unsealServerUrlToken(encodedB, sid);
+        const baseObj = new URL(baseUrl);
+        const resolvedObj = new URL(relR, baseObj);
+        if (resolvedObj.origin !== baseObj.origin || resolvedObj.protocol !== "https:") {
+          res.status(403).json({ error: "Forbidden segment path" });
+          return;
+        }
+        realUrl = resolvedObj.toString();
+      } catch {
+        res.status(400).json({ error: "Invalid segment reference" });
+        return;
+      }
+    } else {
+      const expectedSig = signServerStreamToken(sid, "hls", `seg|${encodedU}`, exp);
+      if (!constantTimeTokenEqual(sig, expectedSig)) {
+        res.status(403).json({ error: "Invalid segment signature" });
+        return;
+      }
+      if (now > exp && (!session || session.kind !== "hls" || !session.isLive)) {
+        res.setHeader("X-Stream-Reauth", "1");
+        res.status(403).json({ error: "Segment link expired" });
+        return;
+      }
+      try {
+        realUrl = unsealServerUrlToken(encodedU, sid);
+      } catch {
+        res.status(400).json({ error: "Invalid segment reference" });
+        return;
+      }
+    }
+    const isLive1Session = sid.startsWith("live1_");
+    const isXKey = isXLiveVideoKeyUrl(realUrl) || isServerXAuthHost(realUrl);
+    if (!isAllowedUpstreamStreamUrl(realUrl) || !isOriginRestrictedHlsHost(realUrl) && !isXKey && !isLive1Session) {
+      res.status(403).json({ error: "Forbidden upstream segment" });
+      return;
+    }
+    if (session && session.kind === "hls") {
+      session.lastActivityAt = now;
+      session.exp = now + STREAM_SESSION_TTL_MS;
+    }
+    const upstreamAbort = new AbortController();
+    const headerTimeout = setTimeout(() => {
+      upstreamAbort.abort();
+    }, 15e3);
+    const totalTimeout = setTimeout(() => {
+      upstreamAbort.abort();
+    }, 35e3);
+    const onReqClose = () => {
+      if (!res.writableEnded) {
+        upstreamAbort.abort();
+      }
+    };
+    req.on("close", onReqClose);
+    try {
+      const fetchHeaders = isXKey ? buildXLiveKeyHeaders() : { "User-Agent": DEFAULT_EDGE_UA };
+      const rangeHeader = typeof req.headers.range === "string" ? req.headers.range.trim() : "";
+      if (rangeHeader) {
+        fetchHeaders.Range = rangeHeader;
+      }
+      const upstreamRes = await fetch(realUrl, {
+        method: req.method === "HEAD" ? "HEAD" : "GET",
+        headers: fetchHeaders,
+        signal: upstreamAbort.signal
+      });
+      clearTimeout(headerTimeout);
+      if (!upstreamRes.ok && upstreamRes.status !== 206) {
+        clearTimeout(totalTimeout);
+        req.off("close", onReqClose);
+        void upstreamRes.body?.cancel().catch(() => {
+        });
+        res.setHeader("Cache-Control", "no-store");
+        res.status(upstreamRes.status || 502).end();
+        return;
+      }
+      const isKeyRequest = isXKey || /(?:^|\/)key(?:[./?#]|$)/i.test(realUrl);
+      const contentType = upstreamRes.headers.get("content-type");
+      const contentLength = upstreamRes.headers.get("content-length");
+      const contentRange = upstreamRes.headers.get("content-range");
+      const acceptRanges = upstreamRes.headers.get("accept-ranges");
+      const cacheControl = upstreamRes.headers.get("cache-control") || "";
+      const safeSegmentCc = cacheControl && !/no-store|no-cache|private/i.test(cacheControl) ? cacheControl : "public, max-age=300";
+      res.setHeader("Content-Type", contentType || "video/mp2t");
+      if (contentLength) res.setHeader("Content-Length", contentLength);
+      if (contentRange) res.setHeader("Content-Range", contentRange);
+      if (acceptRanges) res.setHeader("Accept-Ranges", acceptRanges);
+      res.setHeader(
+        "Cache-Control",
+        isKeyRequest ? "public, max-age=3600, immutable" : safeSegmentCc
+      );
+      if (req.method === "HEAD" || !upstreamRes.body) {
+        clearTimeout(totalTimeout);
+        req.off("close", onReqClose);
+        void upstreamRes.body?.cancel().catch(() => {
+        });
+        res.status(upstreamRes.status).end();
+        return;
+      }
+      res.status(upstreamRes.status);
+      const nodeStream = Readable.fromWeb(upstreamRes.body);
+      const cleanup = () => {
+        clearTimeout(totalTimeout);
+        req.off("close", onReqClose);
+      };
+      nodeStream.on("error", () => {
+        cleanup();
+        if (!res.headersSent) {
+          res.status(502).json({ error: "Upstream segment error" });
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
+      });
+      res.on("close", () => {
+        cleanup();
+        nodeStream.destroy();
+      });
+      res.on("finish", cleanup);
+      nodeStream.pipe(res);
+    } catch {
+      clearTimeout(headerTimeout);
+      clearTimeout(totalTimeout);
+      req.off("close", onReqClose);
+      if (!res.headersSent) {
+        res.status(502).json({ error: "Upstream segment error" });
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
     }
   });
   app.get("/api/edge-fetch/:camId/:file", async (req, res) => {

@@ -212,7 +212,7 @@ export function LiveView({ streams, onSelectStream }: LiveViewProps) {
                 >
                   <LiveStreamSnapshotThumbnail
                     stream={stream}
-                    intervalMs={15_000}
+                    intervalMs={60_000}
                     onRegisterCapture={handleRegisterCapture}
                   />
 

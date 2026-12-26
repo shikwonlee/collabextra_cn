@@ -355,9 +355,12 @@ export async function fetchWithTimeout(
 }
 
 let sameOriginBackendCache: boolean | null = null;
+let sameOriginLiveWsCache: boolean | null = null;
 let sameOriginBackendCheckedAt = 0;
 let sameOriginBackendPromise: Promise<boolean> | null = null;
 const SAME_ORIGIN_NEGATIVE_TTL_MS = 15_000;
+const SAME_ORIGIN_HEALTH_CACHE_KEY = 'cx:same_origin_health:v1';
+const SAME_ORIGIN_HEALTH_CACHE_TTL_MS = 10 * 60_000;
 
 function isKnownSameOriginNodeHostname(): boolean {
   if (typeof window === 'undefined') return false;
@@ -372,22 +375,89 @@ function isKnownSameOriginNodeHostname(): boolean {
   );
 }
 
+function isKnownCloudflareEdgeHostname(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  return host.endsWith('.pages.dev') || host.endsWith('.workers.dev');
+}
+
+function readSameOriginHealthFromSession(): { backend: boolean; liveWs: boolean } | null {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return null;
+    const raw = window.sessionStorage.getItem(SAME_ORIGIN_HEALTH_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      backend?: unknown;
+      liveWs?: unknown;
+      checkedAt?: unknown;
+    };
+    if (
+      typeof parsed.backend === 'boolean' &&
+      typeof parsed.liveWs === 'boolean' &&
+      typeof parsed.checkedAt === 'number' &&
+      Date.now() - parsed.checkedAt < SAME_ORIGIN_HEALTH_CACHE_TTL_MS
+    ) {
+      return { backend: parsed.backend, liveWs: parsed.liveWs };
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
+function writeSameOriginHealthToSession(backend: boolean, liveWs: boolean): void {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(
+        SAME_ORIGIN_HEALTH_CACHE_KEY,
+        JSON.stringify({ backend, liveWs, checkedAt: Date.now() })
+      );
+    }
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
 export function hasSameOriginNodeBackendSync(): boolean {
+  if (isKnownSameOriginNodeHostname()) return true;
+  if (isKnownCloudflareEdgeHostname()) return false;
   if (sameOriginBackendCache !== null) return sameOriginBackendCache;
-  return isKnownSameOriginNodeHostname();
+  const stored = readSameOriginHealthFromSession();
+  if (stored) {
+    sameOriginBackendCache = stored.backend;
+    sameOriginLiveWsCache = stored.liveWs;
+    sameOriginBackendCheckedAt = Date.now();
+    return stored.backend;
+  }
+  return false;
 }
 
 export async function detectSameOriginNodeBackend(): Promise<boolean> {
   if (isKnownSameOriginNodeHostname()) {
     sameOriginBackendCache = true;
+    sameOriginLiveWsCache = true;
     return true;
+  }
+  if (isKnownCloudflareEdgeHostname()) {
+    sameOriginBackendCache = false;
+    sameOriginLiveWsCache = false;
+    sameOriginBackendCheckedAt = Date.now();
+    return false;
   }
   if (sameOriginBackendCache === true) return true;
   // On static CDN/Cloudflare Pages hosts configured with VITE_EDGE_PROXY_*, avoid burning a Worker request on /api/health
   if (getConfiguredEdgeProxyOrigins().length > 0) {
     sameOriginBackendCache = false;
+    sameOriginLiveWsCache = false;
     sameOriginBackendCheckedAt = Date.now();
     return false;
+  }
+  const stored = readSameOriginHealthFromSession();
+  if (stored) {
+    sameOriginBackendCache = stored.backend;
+    sameOriginLiveWsCache = stored.liveWs;
+    sameOriginBackendCheckedAt = Date.now();
+    return stored.backend;
   }
   if (
     sameOriginBackendCache === false &&
@@ -402,14 +472,17 @@ export async function detectSameOriginNodeBackend(): Promise<boolean> {
       const res = await fetchWithTimeout('/api/health', { method: 'GET', cache: 'no-store' }, 3500);
       const ct = (res.headers.get('content-type') || '').toLowerCase();
       if (res.ok && ct.includes('application/json')) {
-        const data = (await res.json()) as { ok?: unknown };
-        if (data?.ok === true) {
-          sameOriginBackendCache = true;
-          sameOriginBackendCheckedAt = Date.now();
-          return true;
-        }
+        const data = (await res.json()) as { ok?: unknown; edge?: unknown; liveWs?: unknown };
+        const supportsLiveWs = data?.ok === true && data?.liveWs === true;
+        const isPersistentNode = data?.ok === true && (data?.edge !== true || supportsLiveWs);
+        sameOriginBackendCache = isPersistentNode;
+        sameOriginLiveWsCache = supportsLiveWs;
+        sameOriginBackendCheckedAt = Date.now();
+        writeSameOriginHealthToSession(isPersistentNode, supportsLiveWs);
+        return isPersistentNode;
       }
       sameOriginBackendCache = false;
+      sameOriginLiveWsCache = false;
       sameOriginBackendCheckedAt = Date.now();
       return false;
     } catch {
@@ -425,10 +498,15 @@ export async function detectSameOriginNodeBackend(): Promise<boolean> {
   }
 }
 
+export async function detectSameOriginLiveWsSupport(): Promise<boolean> {
+  if (sameOriginLiveWsCache !== null) return sameOriginLiveWsCache;
+  await detectSameOriginNodeBackend();
+  return Boolean(sameOriginLiveWsCache);
+}
+
 export function isNodeBackendHost(camId?: EdgeCamId | null): boolean {
   if (getConfiguredEdgeProxyOrigins(camId).length > 0) return true;
-  if (sameOriginBackendCache !== null) return sameOriginBackendCache;
-  return isKnownSameOriginNodeHostname();
+  return hasSameOriginNodeBackendSync();
 }
 
 export async function detectNodeBackendHost(camId?: EdgeCamId | null): Promise<boolean> {
@@ -547,15 +625,13 @@ export async function requestServerStreamSession(params: {
     clearCachedDirectHlsSession(params.url);
   }
 
-  const isSameOriginNode =
-    isDynamicHls || isServerManagedHls || isXStream ? true : await detectSameOriginNodeBackend();
-  const allCandidates =
-    isDynamicHls || isServerManagedHls
-      ? ['']
-      : getOrderedEdgeProxyCandidates(isSameOriginNode, {
-          camId,
-          preferSameOriginFirst: isSameOriginNode,
-        });
+  const isSameOriginNode = await detectSameOriginNodeBackend();
+  const includeSameOrigin =
+    isSameOriginNode || isDynamicHls || isServerManagedHls || isXStream;
+  const allCandidates = getOrderedEdgeProxyCandidates(includeSameOrigin, {
+    camId,
+    preferSameOriginFirst: isSameOriginNode,
+  });
   const candidates = allCandidates.filter((origin) => !isProxyUrlUnsupported(origin, params.url));
   const finalCandidates = candidates.length > 0 ? candidates : allCandidates;
   if (finalCandidates.length === 0) return null;
@@ -624,7 +700,11 @@ export async function requestServerStreamSession(params: {
             status === 404 ||
             status === 410;
           if (isHardStatus) {
-            if (status === 400 && origin) {
+            if (
+              origin &&
+              (status === 400 ||
+                (status === 404 && Boolean(errMsg?.toLowerCase().includes('not configured'))))
+            ) {
               markProxyUrlUnsupported(origin, params.url);
             }
             break;

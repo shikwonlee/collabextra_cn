@@ -3617,12 +3617,203 @@ function buildXLiveKeyHeaders(): Record<string, string> {
   return headers;
 }
 
-function mintServerHlsSegmentUrl(session: ServerStreamSession, realUrl: string): string {
-  const encodedU = session.sid.startsWith('live1_')
+const SERVER_MAX_LIVE_MEDIA_SEGMENTS = 450;
+
+function isServerSegmentScopedTag(trimmedTag: string): boolean {
+  return (
+    trimmedTag.startsWith('#EXTINF:') ||
+    trimmedTag.startsWith('#EXT-X-BYTERANGE:') ||
+    trimmedTag === '#EXT-X-DISCONTINUITY' ||
+    trimmedTag.startsWith('#EXT-X-KEY:') ||
+    trimmedTag.startsWith('#EXT-X-MAP:') ||
+    trimmedTag.startsWith('#EXT-X-PROGRAM-DATE-TIME:') ||
+    trimmedTag.startsWith('#EXT-X-DATERANGE:') ||
+    trimmedTag === '#EXT-X-GAP' ||
+    trimmedTag.startsWith('#EXT-X-BITRATE:')
+  );
+}
+
+function trimServerLiveMediaPlaylist(
+  playlistText: string,
+  maxSegments = SERVER_MAX_LIVE_MEDIA_SEGMENTS
+): string {
+  if (/#EXT-X-STREAM-INF/i.test(playlistText) || !/#EXTINF:/i.test(playlistText)) {
+    return playlistText;
+  }
+  const isCompletedOrVod =
+    /#EXT-X-ENDLIST/i.test(playlistText) || /#EXT-X-PLAYLIST-TYPE\s*:\s*VOD/i.test(playlistText);
+
+  const lines = playlistText.split(/\r?\n/);
+  let firstSegIdx = -1;
+  let totalSegments = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const t = lines[i].trim();
+    if (!t) continue;
+    if (t.charCodeAt(0) === 35) {
+      if (firstSegIdx < 0 && isServerSegmentScopedTag(t)) {
+        firstSegIdx = i;
+      }
+    } else {
+      if (firstSegIdx < 0) firstSegIdx = i;
+      totalSegments += 1;
+    }
+  }
+
+  if (totalSegments === 0 || firstSegIdx < 0) {
+    return playlistText;
+  }
+
+  const dropCount = !isCompletedOrVod && totalSegments > maxSegments ? totalSegments - maxSegments : 0;
+  let activeKeyLine = '';
+  let activeMapLine = '';
+  let droppedDiscontinuities = 0;
+  let keepStartIdx = firstSegIdx;
+
+  if (dropCount > 0) {
+    let seenSegs = 0;
+    for (let i = firstSegIdx; i < lines.length; i += 1) {
+      const t = lines[i].trim();
+      if (!t) continue;
+      if (t.charCodeAt(0) === 35) {
+        if (t === '#EXT-X-DISCONTINUITY') {
+          droppedDiscontinuities += 1;
+        } else if (t.startsWith('#EXT-X-KEY:')) {
+          activeKeyLine = lines[i];
+        } else if (t.startsWith('#EXT-X-MAP:')) {
+          activeMapLine = lines[i];
+        }
+      } else {
+        seenSegs += 1;
+        if (seenSegs === dropCount) {
+          keepStartIdx = i + 1;
+          break;
+        }
+      }
+    }
+  }
+
+  const out: string[] = [];
+  let origMediaSeq = 0;
+  let hasMediaSeqTag = false;
+  let origDiscSeq = 0;
+  let hasDiscSeqTag = false;
+
+  for (let i = 0; i < firstSegIdx; i += 1) {
+    const rawLine = lines[i];
+    const t = rawLine.trim();
+    if (!t) continue;
+    if (t.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+      hasMediaSeqTag = true;
+      const n = Number.parseInt(t.slice('#EXT-X-MEDIA-SEQUENCE:'.length), 10);
+      origMediaSeq = Number.isFinite(n) && n >= 0 ? n : 0;
+      out.push(dropCount > 0 ? `#EXT-X-MEDIA-SEQUENCE:${origMediaSeq + dropCount}` : rawLine);
+    } else if (t.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) {
+      hasDiscSeqTag = true;
+      const n = Number.parseInt(t.slice('#EXT-X-DISCONTINUITY-SEQUENCE:'.length), 10);
+      origDiscSeq = Number.isFinite(n) && n >= 0 ? n : 0;
+      out.push(
+        droppedDiscontinuities > 0
+          ? `#EXT-X-DISCONTINUITY-SEQUENCE:${origDiscSeq + droppedDiscontinuities}`
+          : rawLine
+      );
+    } else if (dropCount > 0 && /^#EXT-X-PLAYLIST-TYPE\s*:\s*EVENT$/i.test(t)) {
+      continue;
+    } else {
+      out.push(rawLine);
+    }
+  }
+
+  if (dropCount > 0 && !hasMediaSeqTag) {
+    out.push(`#EXT-X-MEDIA-SEQUENCE:${origMediaSeq + dropCount}`);
+  }
+  if (droppedDiscontinuities > 0 && !hasDiscSeqTag) {
+    out.push(`#EXT-X-DISCONTINUITY-SEQUENCE:${origDiscSeq + droppedDiscontinuities}`);
+  }
+
+  let firstKeptSegHasKey = false;
+  let firstKeptSegHasMap = false;
+  if (dropCount > 0) {
+    for (let i = keepStartIdx; i < lines.length; i += 1) {
+      const t = lines[i].trim();
+      if (!t) continue;
+      if (t.charCodeAt(0) !== 35) break;
+      if (t.startsWith('#EXT-X-KEY:')) firstKeptSegHasKey = true;
+      else if (t.startsWith('#EXT-X-MAP:')) firstKeptSegHasMap = true;
+    }
+  }
+
+  let lastEmittedKey = '';
+  let lastEmittedMap = '';
+
+  if (dropCount > 0) {
+    if (!firstKeptSegHasKey && activeKeyLine && !/METHOD\s*=\s*NONE/i.test(activeKeyLine)) {
+      out.push(activeKeyLine);
+      lastEmittedKey = activeKeyLine.trim();
+    }
+    if (!firstKeptSegHasMap && activeMapLine) {
+      out.push(activeMapLine);
+      lastEmittedMap = activeMapLine.trim();
+    }
+  }
+
+  for (let i = keepStartIdx; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+    const t = rawLine.trim();
+    if (!t) continue;
+    if (t.charCodeAt(0) === 35) {
+      if (t.startsWith('#EXT-X-KEY:') && !/KEYFORMAT=/i.test(t)) {
+        if (t === lastEmittedKey) continue;
+        lastEmittedKey = t;
+      } else if (t.startsWith('#EXT-X-MAP:')) {
+        if (t === lastEmittedMap) continue;
+        lastEmittedMap = t;
+      }
+    }
+    out.push(rawLine);
+  }
+
+  return out.join('\n');
+}
+
+function mintServerHlsSegmentUrl(
+  session: ServerStreamSession,
+  realUrl: string,
+  sealedDirCache?: Map<string, string>
+): string {
+  const bucketedExp = Math.ceil((Date.now() + 6 * 3600_000) / 3_600_000) * 3_600_000;
+  const segExp = Math.max(session.exp, bucketedExp);
+  const sealTokens = session.sid.startsWith('live1_');
+  if (sealTokens && sealedDirCache && !realUrl.includes('?')) {
+    const lastSlash = realUrl.lastIndexOf('/');
+    if (lastSlash > 8) {
+      const baseUrl = realUrl.slice(0, lastSlash + 1);
+      const relPath = realUrl.slice(lastSlash + 1);
+      if (
+        /^[A-Za-z0-9][A-Za-z0-9._/-]{0,220}$/.test(relPath) &&
+        !relPath.includes('..') &&
+        !relPath.startsWith('/') &&
+        !isHlsPlaylistUri(relPath)
+      ) {
+        let suffix = sealedDirCache.get(baseUrl);
+        if (!suffix) {
+          const sealedDir = sealServerUrlToken(baseUrl, session.sid);
+          const sig = signServerStreamToken(
+            session.sid,
+            'hls',
+            `segdir|${sealedDir}`,
+            segExp
+          );
+          suffix = `&d=${encodeURIComponent(sealedDir)}&exp=${segExp}&sig=${sig}`;
+          sealedDirCache.set(baseUrl, suffix);
+        }
+        return `/api/s/hls/${session.sid}/seg?r=${encodeURIComponent(relPath)}${suffix}`;
+      }
+    }
+  }
+  const encodedU = sealTokens
     ? sealServerUrlToken(realUrl, session.sid)
     : Buffer.from(realUrl, 'utf8').toString('base64url');
-  const bucketedExp = Math.ceil((Date.now() + 6 * 3600_000) / 600_000) * 600_000;
-  const segExp = Math.max(session.exp, bucketedExp);
   const sig = signServerStreamToken(session.sid, 'hls', `seg|${encodedU}`, segExp);
   return `/api/s/hls/${session.sid}/seg?u=${encodeURIComponent(encodedU)}&exp=${segExp}&sig=${sig}`;
 }
@@ -3661,12 +3852,14 @@ function rewriteServerHlsManifest(
   options?: { stripEndList?: boolean }
 ): string {
   const stripEndList = Boolean(options?.stripEndList);
+  const preprocessedManifest = trimServerLiveMediaPlaylist(manifestText);
   const shouldProxyMediaSegments =
     Boolean(session.isManagedLive1) ||
     session.sid.startsWith('live1_') ||
     isOriginRestrictedHlsHost(basePlaylistUrl) ||
     isOriginRestrictedHlsHost(session.originalUrl);
-  const lines = manifestText.split(/\r?\n/);
+  const sealedBaseCache = new Map<string, string>();
+  const lines = preprocessedManifest.split(/\r?\n/);
   const output: string[] = [];
   const usedVariantKeys = new Set<string>();
   const allocVariantKey = (rawKey: string) => {
@@ -3743,7 +3936,7 @@ function rewriteServerHlsManifest(
     if (shouldVirtualizePlaylist && isAllowedUpstreamStreamUrl(absUrl)) {
       output.push(mintServerChildPlaylistUrl(session, absUrl, variantKey));
     } else if (shouldProxyMediaSegments && isAllowedUpstreamStreamUrl(absUrl)) {
-      output.push(mintServerHlsSegmentUrl(session, absUrl));
+      output.push(mintServerHlsSegmentUrl(session, absUrl, sealedBaseCache));
     } else {
       output.push(absUrl);
     }
@@ -4631,35 +4824,109 @@ async function startServer(): Promise<void> {
     }
 
     const sid = String(req.params.sid || '');
+    const encodedD = typeof req.query.d === 'string' ? req.query.d.trim() : '';
+    const encodedB = typeof req.query.b === 'string' ? req.query.b.trim() : '';
+    const relR = typeof req.query.r === 'string' ? req.query.r.trim() : '';
     const encodedU = typeof req.query.u === 'string' ? req.query.u.trim() : '';
     const exp = Number(req.query.exp || '0');
     const sig = typeof req.query.sig === 'string' ? req.query.sig.trim() : '';
     const now = Date.now();
 
-    if (!sid || !encodedU || !sig || !Number.isFinite(exp)) {
+    if (!sid || !sig || !Number.isFinite(exp) || (!encodedU && !((encodedD || encodedB) && relR))) {
       res.status(400).json({ error: 'Invalid segment request' });
       return;
     }
 
-    const expectedSig = signServerStreamToken(sid, 'hls', `seg|${encodedU}`, exp);
-    if (!constantTimeTokenEqual(sig, expectedSig)) {
-      res.status(403).json({ error: 'Invalid segment signature' });
-      return;
-    }
-
     const session = serverStreamSessions.get(sid);
-    if (now > exp && (!session || session.kind !== 'hls' || !session.isLive)) {
-      res.setHeader('X-Stream-Reauth', '1');
-      res.status(403).json({ error: 'Segment link expired' });
-      return;
-    }
-
     let realUrl = '';
-    try {
-      realUrl = unsealServerUrlToken(encodedU, sid);
-    } catch {
-      res.status(400).json({ error: 'Invalid segment reference' });
-      return;
+
+    if (encodedD && relR) {
+      const expectedSig = signServerStreamToken(sid, 'hls', `segdir|${encodedD}`, exp);
+      if (!constantTimeTokenEqual(sig, expectedSig)) {
+        res.status(403).json({ error: 'Invalid segment signature' });
+        return;
+      }
+      if (now > exp && (!session || session.kind !== 'hls' || !session.isLive)) {
+        res.setHeader('X-Stream-Reauth', '1');
+        res.status(403).json({ error: 'Segment link expired' });
+        return;
+      }
+      if (
+        !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,220}$/.test(relR) ||
+        relR.includes('..') ||
+        relR.startsWith('/') ||
+        isHlsPlaylistUri(relR)
+      ) {
+        res.status(400).json({ error: 'Invalid segment path' });
+        return;
+      }
+      try {
+        const baseUrl = unsealServerUrlToken(encodedD, sid);
+        const baseObj = new URL(baseUrl);
+        const resolvedObj = new URL(relR, baseObj);
+        if (
+          resolvedObj.origin !== baseObj.origin ||
+          resolvedObj.protocol !== 'https:' ||
+          !resolvedObj.pathname.startsWith(baseObj.pathname)
+        ) {
+          res.status(403).json({ error: 'Forbidden segment path' });
+          return;
+        }
+        realUrl = resolvedObj.toString();
+      } catch {
+        res.status(400).json({ error: 'Invalid segment reference' });
+        return;
+      }
+    } else if (encodedB && relR) {
+      const expectedSig = signServerStreamToken(sid, 'hls', `seg|${encodedB}|${relR}`, exp);
+      if (!constantTimeTokenEqual(sig, expectedSig)) {
+        res.status(403).json({ error: 'Invalid segment signature' });
+        return;
+      }
+      if (now > exp && (!session || session.kind !== 'hls' || !session.isLive)) {
+        res.setHeader('X-Stream-Reauth', '1');
+        res.status(403).json({ error: 'Segment link expired' });
+        return;
+      }
+      if (
+        relR.startsWith('/') ||
+        relR.includes('..') ||
+        relR.includes('\\') ||
+        /^[a-zA-Z]+:/.test(relR)
+      ) {
+        res.status(400).json({ error: 'Invalid segment path' });
+        return;
+      }
+      try {
+        const baseUrl = unsealServerUrlToken(encodedB, sid);
+        const baseObj = new URL(baseUrl);
+        const resolvedObj = new URL(relR, baseObj);
+        if (resolvedObj.origin !== baseObj.origin || resolvedObj.protocol !== 'https:') {
+          res.status(403).json({ error: 'Forbidden segment path' });
+          return;
+        }
+        realUrl = resolvedObj.toString();
+      } catch {
+        res.status(400).json({ error: 'Invalid segment reference' });
+        return;
+      }
+    } else {
+      const expectedSig = signServerStreamToken(sid, 'hls', `seg|${encodedU}`, exp);
+      if (!constantTimeTokenEqual(sig, expectedSig)) {
+        res.status(403).json({ error: 'Invalid segment signature' });
+        return;
+      }
+      if (now > exp && (!session || session.kind !== 'hls' || !session.isLive)) {
+        res.setHeader('X-Stream-Reauth', '1');
+        res.status(403).json({ error: 'Segment link expired' });
+        return;
+      }
+      try {
+        realUrl = unsealServerUrlToken(encodedU, sid);
+      } catch {
+        res.status(400).json({ error: 'Invalid segment reference' });
+        return;
+      }
     }
 
     const isLive1Session = sid.startsWith('live1_');
@@ -4716,16 +4983,24 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const isKeyRequest = isXKey || /(?:^|\/)key(?:[./?#]|$)/i.test(realUrl);
       const contentType = upstreamRes.headers.get('content-type');
       const contentLength = upstreamRes.headers.get('content-length');
       const contentRange = upstreamRes.headers.get('content-range');
       const acceptRanges = upstreamRes.headers.get('accept-ranges');
-      const cacheControl = upstreamRes.headers.get('cache-control');
+      const cacheControl = upstreamRes.headers.get('cache-control') || '';
+      const safeSegmentCc =
+        cacheControl && !/no-store|no-cache|private/i.test(cacheControl)
+          ? cacheControl
+          : 'public, max-age=300';
       res.setHeader('Content-Type', contentType || 'video/mp2t');
       if (contentLength) res.setHeader('Content-Length', contentLength);
       if (contentRange) res.setHeader('Content-Range', contentRange);
       if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
-      res.setHeader('Cache-Control', cacheControl || 'public, max-age=300');
+      res.setHeader(
+        'Cache-Control',
+        isKeyRequest ? 'public, max-age=3600, immutable' : safeSegmentCc
+      );
 
       if (req.method === 'HEAD' || !upstreamRes.body) {
         clearTimeout(totalTimeout);

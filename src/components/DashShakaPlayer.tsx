@@ -3019,7 +3019,41 @@ export function DashShakaPlayer({
       let hlsMediaRetries = 0;
       let hlsSessionRetries = 0;
       let lastHlsHttpStatus: number | null = null;
+      let hlsLoadStopped = false;
+      let pausedStopTimer: number | null = null;
       const hlsAbort = new AbortController();
+
+      const clearPausedStopTimer = () => {
+        if (pausedStopTimer !== null) {
+          window.clearTimeout(pausedStopTimer);
+          pausedStopTimer = null;
+        }
+      };
+
+      const pauseHlsBackgroundLoad = () => {
+        clearPausedStopTimer();
+        if (!hls || hlsLoadStopped || !videoEl.paused) return;
+        hlsLoadStopped = true;
+        hls.stopLoad();
+      };
+
+      const schedulePausedHlsStop = (delayMs = 15_000) => {
+        clearPausedStopTimer();
+        pausedStopTimer = window.setTimeout(() => {
+          pausedStopTimer = null;
+          if (!cancelled && videoEl.paused) {
+            pauseHlsBackgroundLoad();
+          }
+        }, delayMs);
+      };
+
+      const resumeHlsLoad = () => {
+        clearPausedStopTimer();
+        if (hls && hlsLoadStopped) {
+          hlsLoadStopped = false;
+          hls.startLoad();
+        }
+      };
 
       const resolveHlsPlaybackUrl = async (forceResync: boolean) => {
         let playbackUrl = src;
@@ -3107,9 +3141,9 @@ export function DashShakaPlayer({
             preferManagedMediaSource: true,
             lowLatencyMode: false,
             startLevel: -1,
-            abrEwmaDefaultEstimate: mobile ? 800_000 : 5_000_000,
-            abrEwmaFastLive: 3.0,
-            abrEwmaSlowLive: 9.0,
+            abrEwmaDefaultEstimate: mobile ? 600_000 : 5_000_000,
+            abrEwmaFastLive: mobile ? 2.0 : 3.0,
+            abrEwmaSlowLive: mobile ? 7.0 : 9.0,
             maxBufferLength: mobile ? 16 : 24,
             maxMaxBufferLength: mobile ? 32 : 48,
             backBufferLength: mobile ? 30 : 60,
@@ -3264,6 +3298,7 @@ export function DashShakaPlayer({
 
       const handleVideoPlay = () => {
         if (cancelled) return;
+        resumeHlsLoad();
         isPlayingRef.current = true;
         reconnectAttemptsRef.current = 0;
         setStreamError(null);
@@ -3283,6 +3318,26 @@ export function DashShakaPlayer({
         onPlayingChangeRef.current(false);
         clearHideTimer();
         onControlsVisibilityChangeRef.current(true);
+        if (document.visibilityState === 'hidden') {
+          pauseHlsBackgroundLoad();
+        } else {
+          schedulePausedHlsStop(15_000);
+        }
+      };
+
+      const handleVideoSeeking = () => {
+        if (cancelled) return;
+        resumeHlsLoad();
+        if (videoEl.paused) {
+          schedulePausedHlsStop(15_000);
+        }
+      };
+
+      const handleVisibilityChangeForHls = () => {
+        if (cancelled) return;
+        if (document.visibilityState === 'hidden' && videoEl.paused) {
+          pauseHlsBackgroundLoad();
+        }
       };
 
       const handleVideoWaiting = () => {
@@ -3294,6 +3349,7 @@ export function DashShakaPlayer({
 
       const handleVideoPlaying = () => {
         if (!cancelled) {
+          resumeHlsLoad();
           isPlayingRef.current = true;
           reconnectAttemptsRef.current = 0;
           setStreamError(null);
@@ -3361,6 +3417,7 @@ export function DashShakaPlayer({
 
       videoEl.addEventListener('play', handleVideoPlay);
       videoEl.addEventListener('pause', handleVideoPause);
+      videoEl.addEventListener('seeking', handleVideoSeeking);
       videoEl.addEventListener('waiting', handleVideoWaiting);
       videoEl.addEventListener('playing', handleVideoPlaying);
       videoEl.addEventListener('canplay', handleVideoCanPlay);
@@ -3369,6 +3426,7 @@ export function DashShakaPlayer({
       videoEl.addEventListener('resize', handleLoadedMetadata);
       videoEl.addEventListener('volumechange', handleVolumeEvent);
 
+      document.addEventListener('visibilitychange', handleVisibilityChangeForHls);
       window.addEventListener('pointerdown', handleFirstGestureUnmute, true);
       window.addEventListener('click', handleFirstGestureUnmute, true);
       window.addEventListener('keydown', handleFirstGestureUnmute, true);
@@ -3377,12 +3435,14 @@ export function DashShakaPlayer({
         cancelled = true;
         hlsAbort.abort();
         clearHideTimer();
+        clearPausedStopTimer();
         if (retryTimerRef.current !== null) {
           window.clearTimeout(retryTimerRef.current);
           retryTimerRef.current = null;
         }
         videoEl.removeEventListener('play', handleVideoPlay);
         videoEl.removeEventListener('pause', handleVideoPause);
+        videoEl.removeEventListener('seeking', handleVideoSeeking);
         videoEl.removeEventListener('waiting', handleVideoWaiting);
         videoEl.removeEventListener('playing', handleVideoPlaying);
         videoEl.removeEventListener('canplay', handleVideoCanPlay);
@@ -3390,6 +3450,7 @@ export function DashShakaPlayer({
         videoEl.removeEventListener('loadedmetadata', handleLoadedMetadata);
         videoEl.removeEventListener('resize', handleLoadedMetadata);
         videoEl.removeEventListener('volumechange', handleVolumeEvent);
+        document.removeEventListener('visibilitychange', handleVisibilityChangeForHls);
         window.removeEventListener('pointerdown', handleFirstGestureUnmute, true);
         window.removeEventListener('click', handleFirstGestureUnmute, true);
         window.removeEventListener('keydown', handleFirstGestureUnmute, true);

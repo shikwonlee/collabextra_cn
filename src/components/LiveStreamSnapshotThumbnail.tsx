@@ -21,6 +21,10 @@ import {
   unregisterDynamicHlsSids,
 } from './DashShakaPlayer';
 
+const RECENT_THUMBNAIL_SKIP_MS = 45_000;
+const SHARE_FRESH_REUSE_MS = 15_000;
+const lastThumbnailCapturedAtMap = new Map<string, number>();
+
 interface LiveStreamSnapshotThumbnailProps {
   stream: VideoItem;
   intervalMs?: number;
@@ -51,7 +55,7 @@ function extractHttpStatus(err: unknown): number | null {
 
 export function LiveStreamSnapshotThumbnail({
   stream,
-  intervalMs = 15_000,
+  intervalMs = 60_000,
   onRegisterCapture,
 }: LiveStreamSnapshotThumbnailProps) {
   const triggerFreshCaptureRef = useRef<(() => Promise<string | null>) | null>(null);
@@ -180,11 +184,30 @@ export function LiveStreamSnapshotThumbnail({
     };
 
     let streamReady = false;
+    let isSampling = false;
+    let samplerReady = false;
     let shakaPlayer: shaka.Player | null = null;
     let usingNativeHls = false;
+    let nativeStreamUrl: string | null = null;
     let streamSession: ReturnType<typeof createProtectedStreamSession> | null = null;
     const registeredHlsSids = new Set<string>();
     let samplerRetries = 0;
+    let hasCapturedOnce = Boolean(cached);
+
+    const stopBackgroundSamplerPolling = () => {
+      streamReady = false;
+      isSampling = false;
+      if (shakaPlayer) {
+        void shakaPlayer.unload().catch(() => {});
+      } else if (usingNativeHls) {
+        try {
+          videoEl.removeAttribute('src');
+          videoEl.load();
+        } catch {
+          // Ignore unload error
+        }
+      }
+    };
 
     const captureSnapshotAndPause = () => {
       if (cancelled) return;
@@ -194,6 +217,8 @@ export function LiveStreamSnapshotThumbnail({
       }
       const dataUrl = encodeSnapshotFromOffscreenVideo();
       if (dataUrl) {
+        hasCapturedOnce = true;
+        lastThumbnailCapturedAtMap.set(stream.id, Date.now());
         latestSnapshotRef.current = dataUrl;
         setSnapshotUrl(dataUrl);
         setThumbnailErrorCode(null);
@@ -204,6 +229,7 @@ export function LiveStreamSnapshotThumbnail({
       } catch {
         // Ignore pause errors
       }
+      stopBackgroundSamplerPolling();
       notifyFrameWaiters();
     };
 
@@ -266,8 +292,21 @@ export function LiveStreamSnapshotThumbnail({
       void videoEl.play().catch(() => {});
     };
 
+    const triggerSampleCycle = (resync = false) => {
+      if (cancelled || !samplerReady || isSampling) return;
+      if (shakaPlayer) {
+        void startShakaSampler(resync);
+      } else if (usingNativeHls) {
+        void startNativeHlsSampler();
+      }
+    };
+
     triggerFreshCaptureRef.current = async (): Promise<string | null> => {
       if (cancelled) return latestSnapshotRef.current;
+      const lastCapturedAt = lastThumbnailCapturedAtMap.get(stream.id) ?? 0;
+      if (latestSnapshotRef.current && Date.now() - lastCapturedAt < SHARE_FRESH_REUSE_MS) {
+        return latestSnapshotRef.current;
+      }
       await new Promise<void>((resolve) => {
         let done = false;
         const finish = () => {
@@ -277,9 +316,11 @@ export function LiveStreamSnapshotThumbnail({
           resolve();
         };
         frameWaiters.add(finish);
-        window.setTimeout(finish, streamReady ? 1600 : 2000);
+        window.setTimeout(finish, streamReady ? 1600 : 3500);
         if (streamReady) {
           grabNextFrameAtLiveEdge();
+        } else {
+          triggerSampleCycle(false);
         }
       });
       if (cancelled) return latestSnapshotRef.current;
@@ -300,6 +341,7 @@ export function LiveStreamSnapshotThumbnail({
 
     const startShakaSampler = async (resync = false) => {
       if (cancelled || !shakaPlayer || !streamSession) return;
+      isSampling = true;
       try {
         await loadShakaStreamWithFallbacks({
           player: shakaPlayer,
@@ -313,7 +355,7 @@ export function LiveStreamSnapshotThumbnail({
         });
         if (cancelled) return;
 
-        // Prefer 360p/480p for lightweight 15-second thumbnail capture
+        // Prefer 360p/480p for lightweight thumbnail capture
         try {
           const tracks = shakaPlayer.getVariantTracks();
           if (tracks.length > 0) {
@@ -334,6 +376,7 @@ export function LiveStreamSnapshotThumbnail({
         setThumbnailErrorCode(null);
         grabNextFrameAtLiveEdge();
       } catch (err) {
+        isSampling = false;
         if (cancelled) return;
         const code = extractHttpStatus(err);
         if (code !== null) {
@@ -343,7 +386,68 @@ export function LiveStreamSnapshotThumbnail({
         if (code !== 404 && code !== 400 && samplerRetries < 3) {
           samplerRetries += 1;
           scheduleSamplerRetry(true, 3500 * samplerRetries);
+        } else {
+          notifyFrameWaiters();
         }
+      }
+    };
+
+    const startNativeHlsSampler = async () => {
+      if (cancelled || !usingNativeHls) return;
+      isSampling = true;
+      try {
+        let nativeUrl = nativeStreamUrl || rawUrl;
+        if (
+          !nativeStreamUrl &&
+          (isDynamicHlsFeedUrl(rawUrl) ||
+            isServerManagedHlsFeedUrl(rawUrl) ||
+            isXStreamUrl(rawUrl))
+        ) {
+          const session = await requestServerStreamSession({
+            url: rawUrl,
+            kind: 'hls',
+            isLive: true,
+          });
+          if (cancelled || !session?.manifestUrl) {
+            isSampling = false;
+            return;
+          }
+          nativeUrl = session.manifestUrl;
+          nativeStreamUrl = nativeUrl;
+        }
+        let retriedWithoutCors = false;
+        videoEl.crossOrigin = 'anonymous';
+        const handleNativeError = () => {
+          if (cancelled || retriedWithoutCors) {
+            isSampling = false;
+            return;
+          }
+          retriedWithoutCors = true;
+          videoEl.removeAttribute('crossorigin');
+          videoEl.crossOrigin = null;
+          videoEl.src = nativeUrl;
+          try {
+            videoEl.load();
+          } catch {
+            // Ignore load error
+          }
+        };
+        videoEl.addEventListener('error', handleNativeError);
+        videoEl.src = nativeUrl;
+        videoEl.addEventListener(
+          'loadeddata',
+          () => {
+            videoEl.removeEventListener('error', handleNativeError);
+            if (!cancelled) {
+              streamReady = true;
+              grabNextFrameAtLiveEdge();
+            }
+          },
+          { once: true }
+        );
+        videoEl.load();
+      } catch {
+        isSampling = false;
       }
     };
 
@@ -410,7 +514,13 @@ export function LiveStreamSnapshotThumbnail({
           };
           player.addEventListener('error', onPlayerError);
 
-          void startShakaSampler(false);
+          const shouldDeferInitialSample =
+            hasCapturedOnce &&
+            Date.now() - (lastThumbnailCapturedAtMap.get(stream.id) ?? 0) < RECENT_THUMBNAIL_SKIP_MS;
+          samplerReady = true;
+          if (!shouldDeferInitialSample && document.visibilityState !== 'hidden') {
+            void startShakaSampler(false);
+          }
         })
         .catch(() => {});
     } else if (
@@ -419,60 +529,21 @@ export function LiveStreamSnapshotThumbnail({
       videoEl.canPlayType('application/vnd.apple.mpegurl')
     ) {
       usingNativeHls = true;
-      void (async () => {
-        let nativeUrl = rawUrl;
-        if (
-          isDynamicHlsFeedUrl(rawUrl) ||
-          isServerManagedHlsFeedUrl(rawUrl) ||
-          isXStreamUrl(rawUrl)
-        ) {
-          const session = await requestServerStreamSession({
-            url: rawUrl,
-            kind: 'hls',
-            isLive: true,
-          });
-          if (cancelled || !session?.manifestUrl) return;
-          nativeUrl = session.manifestUrl;
-        }
-        let retriedWithoutCors = false;
-        videoEl.crossOrigin = 'anonymous';
-        const handleNativeError = () => {
-          if (cancelled || retriedWithoutCors) return;
-          retriedWithoutCors = true;
-          videoEl.removeAttribute('crossorigin');
-          videoEl.crossOrigin = null;
-          videoEl.src = nativeUrl;
-          try {
-            videoEl.load();
-          } catch {
-            // Ignore load error
-          }
-        };
-        videoEl.addEventListener('error', handleNativeError);
-        videoEl.src = nativeUrl;
-        videoEl.addEventListener(
-          'loadeddata',
-          () => {
-            videoEl.removeEventListener('error', handleNativeError);
-            if (!cancelled) {
-              streamReady = true;
-              grabNextFrameAtLiveEdge();
-            }
-          },
-          { once: true }
-        );
-        try {
-          videoEl.load();
-        } catch {
-          // Ignore load error
-        }
-      })();
+      samplerReady = true;
+      const shouldDeferInitialSample =
+        hasCapturedOnce &&
+        Date.now() - (lastThumbnailCapturedAtMap.get(stream.id) ?? 0) < RECENT_THUMBNAIL_SKIP_MS;
+      if (!shouldDeferInitialSample && document.visibilityState !== 'hidden') {
+        void startNativeHlsSampler();
+      }
     }
 
     refreshTimer = window.setInterval(() => {
       if (cancelled || document.visibilityState === 'hidden') return;
       if (streamReady) {
         grabNextFrameAtLiveEdge();
+      } else {
+        triggerSampleCycle(false);
       }
     }, intervalMs);
 

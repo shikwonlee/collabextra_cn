@@ -2610,6 +2610,78 @@ function rewriteCfOriginRestrictedChildPlaylist(
   return instantiateCfChildPlaylistTemplate(compiled, sid, env);
 }
 
+function rewriteCfMasterRestrictedChildrenOnly(
+  normalizedMaster: string,
+  sid: string,
+  env: WorkerEnv
+): string {
+  const childExp = Date.now() + 6 * 60 * 60_000;
+  const signKey = getCfStreamSignKeySync(env);
+  let idx = 0;
+
+  const proxyChildUrlIfRestricted = (rawUri: string): string => {
+    if (!isOriginRestrictedCfHlsHost(rawUri) && !isCfXAuthHost(rawUri)) {
+      return rawUri;
+    }
+    const curIdx = idx++;
+    const encodedU = sealCfUrlTokenSync(rawUri, sid, env);
+    const childSig = signCfStreamTokenSync(
+      sid,
+      'hls',
+      `p/${curIdx}|0|${encodedU}`,
+      childExp,
+      env,
+      signKey
+    );
+    return `/api/s/hls/${sid}/p/${curIdx}.m3u8?u=${encodeURIComponent(encodedU)}&ev=0&exp=${childExp}&sig=${childSig}`;
+  };
+
+  const lines =
+    normalizedMaster.indexOf('\r') >= 0
+      ? normalizedMaster.split(/\r?\n/)
+      : normalizedMaster.split('\n');
+  let nextLineIsVariant = false;
+  const out: string[] = new Array(lines.length);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      out[i] = line;
+      continue;
+    }
+    if (trimmed.charCodeAt(0) === 35) {
+      if (trimmed.startsWith('#EXT-X-STREAM-INF')) {
+        nextLineIsVariant = true;
+        out[i] = line;
+        continue;
+      }
+      nextLineIsVariant = false;
+      const isPlaylistTag =
+        trimmed.startsWith('#EXT-X-MEDIA') ||
+        trimmed.startsWith('#EXT-X-I-FRAME-STREAM-INF') ||
+        trimmed.startsWith('#EXT-X-CONTENT-STEERING');
+      if (isPlaylistTag && trimmed.includes('URI="')) {
+        out[i] = line.replace(/URI="([^"]+)"/g, (_m, rawUri: string) => {
+          return `URI="${proxyChildUrlIfRestricted(rawUri)}"`;
+        });
+      } else {
+        out[i] = line;
+      }
+      continue;
+    }
+
+    if (nextLineIsVariant || isCfHlsPlaylistUri(trimmed)) {
+      nextLineIsVariant = false;
+      out[i] = proxyChildUrlIfRestricted(trimmed);
+    } else {
+      out[i] = line;
+    }
+  }
+
+  return out.join('\n');
+}
+
 function isAllowedCfKickHlsChildUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
@@ -3376,7 +3448,19 @@ async function handleCloudflareLiveApi(
         } catch {
           return jsonResp({ error: 'Invalid stream reference' }, 400);
         }
-        if (!isOriginRestrictedCfHlsHost(upstreamMasterUrl)) {
+        const isAllowedExtMasterHost =
+          isOriginRestrictedCfHlsHost(upstreamMasterUrl) ||
+          isCfXAuthHost(upstreamMasterUrl) ||
+          (() => {
+            try {
+              const p = new URL(upstreamMasterUrl);
+              const h = p.hostname.toLowerCase();
+              return p.protocol === 'https:' && (h === 'video.twimg.com' || h.endsWith('.twimg.com'));
+            } catch {
+              return false;
+            }
+          })();
+        if (!isAllowedExtMasterHost) {
           return jsonResp({ error: 'Forbidden upstream playlist' }, 403);
         }
       }
@@ -3469,7 +3553,7 @@ async function handleCloudflareLiveApi(
                   false,
                   true
                 )
-              : normalizedMaster;
+              : rewriteCfMasterRestrictedChildrenOnly(normalizedMaster, sid, env);
         return new Response(bodyText, {
           status: 200,
           headers: {
@@ -3565,6 +3649,7 @@ async function handleCloudflareLiveApi(
     if (
       !isKickChild &&
       !isOriginRestrictedChild &&
+      !isCfXAuthHost(upstreamChildUrl) &&
       !(isLive1Session && isSafeCfPublicHttpsUrl(upstreamChildUrl))
     ) {
       return jsonResp({ error: 'Forbidden upstream playlist' }, 403);
@@ -3673,9 +3758,9 @@ async function handleCloudflareLiveApi(
               stripEndList,
             });
             const needsProxyRewrite =
-              isLive1Session ||
               isOriginRestrictedChild ||
-              isOriginRestrictedCfHlsHost(finalChildUrl);
+              isOriginRestrictedCfHlsHost(finalChildUrl) ||
+              isCfXAuthHost(finalChildUrl);
             const entry: CfChildPlaylistEntry = {
               normalizedChild,
               needsProxyRewrite,
@@ -3683,7 +3768,7 @@ async function handleCloudflareLiveApi(
                 ? {
                     compiledTemplate: compileCfChildPlaylistTemplate(
                       normalizedChild,
-                      isLive1Session
+                      false
                     ),
                   }
                 : {}),
@@ -3743,7 +3828,7 @@ async function handleCloudflareLiveApi(
                   cachedEntry.normalizedChild,
                   sid,
                   env,
-                  isLive1Session,
+                  false,
                   true
                 )
             : cachedEntry.normalizedChild;

@@ -4,6 +4,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { type ReadableStream as WebReadableStream } from 'node:stream/web';
 import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
 import { INITIAL_LIVE_STREAMS, INITIAL_VIDEOS } from './src/data/mediaCatalog';
@@ -2793,6 +2795,38 @@ const xStreamResolveCache = new Map<
   string,
   { result: XStreamResolveResult; fetchedAtMs: number }
 >();
+const xStreamResolveInFlight = new Map<string, Promise<XStreamResolveResult>>();
+let cachedXGuestToken: { token: string; fetchedAtMs: number } | null = null;
+let xGuestTokenInFlight: Promise<string | null> | null = null;
+
+async function getSharedXGuestToken(baseHeaders: Record<string, string>): Promise<string | null> {
+  const now = Date.now();
+  if (cachedXGuestToken && now - cachedXGuestToken.fetchedAtMs < 10 * 60_000) {
+    return cachedXGuestToken.token;
+  }
+  if (xGuestTokenInFlight) {
+    return xGuestTokenInFlight;
+  }
+  xGuestTokenInFlight = (async () => {
+    try {
+      const gRes = await fetch('https://api.x.com/1.1/guest/activate.json', {
+        method: 'POST',
+        headers: baseHeaders,
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!gRes.ok) return null;
+      const gData = (await gRes.json()) as { guest_token?: unknown };
+      if (typeof gData.guest_token !== 'string' || !gData.guest_token) return null;
+      cachedXGuestToken = { token: gData.guest_token, fetchedAtMs: Date.now() };
+      return gData.guest_token;
+    } catch {
+      return null;
+    } finally {
+      xGuestTokenInFlight = null;
+    }
+  })();
+  return xGuestTokenInFlight;
+}
 
 function parseXStreamTarget(rawUrl: string): XStreamTarget | null {
   try {
@@ -2911,27 +2945,30 @@ async function resolveXLiveStreamSource(
     }
   }
 
-  const authToken = (process.env.X_AUTH_TOKEN || '').trim();
-  const ct0 = (process.env.X_CT0 || '').trim();
-  const hasAuthCookies = Boolean(authToken && ct0);
+  if (!forceRefresh) {
+    const inflight = xStreamResolveInFlight.get(cacheKey);
+    if (inflight) {
+      return inflight;
+    }
+  }
 
-  const apiHeaders: Record<string, string> = {
-    Authorization: X_WEB_BEARER,
-    'User-Agent': DEFAULT_EDGE_UA,
-  };
+  const workPromise = (async (): Promise<XStreamResolveResult> => {
+    const authToken = (process.env.X_AUTH_TOKEN || '').trim();
+    const ct0 = (process.env.X_CT0 || '').trim();
+    const hasAuthCookies = Boolean(authToken && ct0);
 
-  if (hasAuthCookies) {
-    apiHeaders.Cookie = `auth_token=${authToken}; ct0=${ct0}`;
-    apiHeaders['x-csrf-token'] = ct0;
-    apiHeaders['x-twitter-auth-type'] = 'OAuth2Session';
-  } else {
-    try {
-      const gRes = await fetch('https://api.x.com/1.1/guest/activate.json', {
-        method: 'POST',
-        headers: apiHeaders,
-        signal: AbortSignal.timeout(6000),
-      });
-      if (!gRes.ok) {
+    const apiHeaders: Record<string, string> = {
+      Authorization: X_WEB_BEARER,
+      'User-Agent': DEFAULT_EDGE_UA,
+    };
+
+    if (hasAuthCookies) {
+      apiHeaders.Cookie = `auth_token=${authToken}; ct0=${ct0}`;
+      apiHeaders['x-csrf-token'] = ct0;
+      apiHeaders['x-twitter-auth-type'] = 'OAuth2Session';
+    } else {
+      const guestToken = await getSharedXGuestToken(apiHeaders);
+      if (!guestToken) {
         const failRes: XStreamResolveResult = {
           ok: false,
           status: 502,
@@ -2940,36 +2977,17 @@ async function resolveXLiveStreamSource(
         xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
         return failRes;
       }
-      const gData = (await gRes.json()) as { guest_token?: unknown };
-      if (typeof gData.guest_token !== 'string' || !gData.guest_token) {
-        const failRes: XStreamResolveResult = {
-          ok: false,
-          status: 502,
-          error: 'X guest token unavailable.',
-        };
-        xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
-        return failRes;
-      }
-      apiHeaders['x-guest-token'] = gData.guest_token;
-    } catch {
-      const failRes: XStreamResolveResult = {
-        ok: false,
-        status: 502,
-        error: 'Unable to reach X API.',
-      };
-      xStreamResolveCache.set(cacheKey, { result: failRes, fetchedAtMs: Date.now() });
-      return failRes;
+      apiHeaders['x-guest-token'] = guestToken;
     }
-  }
 
-  if (target.type === 'broadcast') {
-    const resolved = await resolveXBroadcastHlsUrl(target.broadcastId, apiHeaders);
-    const result: XStreamResolveResult = resolved
-      ? { ok: true, status: 200, masterUrl: resolved }
-      : { ok: false, status: 404, error: 'X broadcast is offline or unavailable.' };
-    xStreamResolveCache.set(cacheKey, { result, fetchedAtMs: Date.now() });
-    return result;
-  }
+    if (target.type === 'broadcast') {
+      const resolved = await resolveXBroadcastHlsUrl(target.broadcastId, apiHeaders);
+      const result: XStreamResolveResult = resolved
+        ? { ok: true, status: 200, masterUrl: resolved }
+        : { ok: false, status: 404, error: 'X broadcast is offline or unavailable.' };
+      xStreamResolveCache.set(cacheKey, { result, fetchedAtMs: Date.now() });
+      return result;
+    }
 
   try {
     const userVars = encodeURIComponent(
@@ -3148,6 +3166,14 @@ async function resolveXLiveStreamSource(
     xStreamResolveCache.set(cacheKey, { result: errRes, fetchedAtMs: Date.now() });
     return errRes;
   }
+  })();
+
+  xStreamResolveInFlight.set(cacheKey, workPromise);
+  try {
+    return await workPromise;
+  } finally {
+    xStreamResolveInFlight.delete(cacheKey);
+  }
 }
 
 interface ServerChildPlaylist {
@@ -3168,6 +3194,9 @@ interface ServerStreamSession {
   manifestReadCount: number;
   lastActivityAt: number;
   childUrls: Map<string, ServerChildPlaylist>;
+  cachedMasterText?: string;
+  cachedMasterFinalUrl?: string;
+  cachedMasterAtMs?: number;
 }
 
 const serverStreamSessions = new Map<string, ServerStreamSession>();
@@ -3352,12 +3381,15 @@ function assertInternalPlayerRequest(
     return true;
   }
 
-  // iOS/macOS native <video> (AppleCoreMedia/AVPlayer) omits Sec-Fetch-* and Referer
+  // iOS/macOS/Android native <video> (AppleCoreMedia/AVPlayer/Stagefright/ExoPlayer) omits Sec-Fetch-* and may include or omit Referer
   if (
     allowNativeMediaPlayer &&
     !secSite &&
-    !referer &&
-    (ua.includes('applecoremedia/') || secDest === 'video' || secDest === 'audio')
+    (ua.includes('applecoremedia/') ||
+      ua.includes('avfoundation') ||
+      ua.includes('stagefright') ||
+      ua.includes('exoplayer') ||
+      (!referer && (secDest === 'video' || secDest === 'audio')))
   ) {
     return true;
   }
@@ -3985,6 +4017,10 @@ async function startServer(): Promise<void> {
       resolvedOriginalUrl = xResolved.masterUrl;
     }
 
+    let probedMasterText: string | undefined;
+    let probedMasterFinalUrl: string | undefined;
+    let probedMasterAtMs: number | undefined;
+
     if (requestedKind === 'hls' && (isManagedLive1 || isOriginRestrictedHlsHost(resolvedOriginalUrl))) {
       try {
         const probeRes = await fetch(resolvedOriginalUrl, {
@@ -3995,32 +4031,46 @@ async function startServer(): Promise<void> {
           signal: AbortSignal.timeout(8000),
         });
         if (!probeRes.ok) {
-          res.setHeader('Cache-Control', 'no-store');
-          res.status(probeRes.status === 401 || probeRes.status === 403 ? 403 : 404).json({
-            error:
-              probeRes.status === 401 || probeRes.status === 403
-                ? 'Stream access was denied by upstream host.'
-                : 'Live stream is currently offline or expired.',
-          });
-          return;
-        }
-        const probeText = await probeRes.text();
-        const keyMatch = probeText.match(/#EXT-X-KEY:[^\n]*URI="([^"]+)"/i);
-        if (keyMatch?.[1]) {
-          const keyUrl = resolveUpstreamUri(keyMatch[1], probeRes.url || resolvedOriginalUrl);
-          if (isXLiveVideoKeyUrl(keyUrl)) {
-            const keyRes = await fetch(keyUrl, {
-              method: 'GET',
-              headers: buildXLiveKeyHeaders(),
-              signal: AbortSignal.timeout(8000),
+          if (
+            probeRes.status === 401 ||
+            probeRes.status === 403 ||
+            probeRes.status === 404 ||
+            probeRes.status === 410
+          ) {
+            res.setHeader('Cache-Control', 'no-store');
+            res.status(probeRes.status === 401 || probeRes.status === 403 ? 403 : 404).json({
+              error:
+                probeRes.status === 401 || probeRes.status === 403
+                  ? 'Stream access was denied by upstream host.'
+                  : 'Live stream is currently offline or expired.',
             });
-            if (keyRes.status === 401 || keyRes.status === 403) {
-              res.setHeader('Cache-Control', 'no-store');
-              res.status(403).json({
-                error:
-                  'This private stream is AES-128 encrypted and X denied key access (403). Configure X_AUTH_TOKEN and X_CT0 from an authorized follower account on the server to decrypt it.',
+            return;
+          }
+          // For transient 5xx upstream probe errors, let player session proceed and retry cleanly
+        } else {
+          const probeText = await probeRes.text();
+          if (probeText.includes('#EXTM3U')) {
+            probedMasterText = probeText;
+            probedMasterFinalUrl = probeRes.url || resolvedOriginalUrl;
+            probedMasterAtMs = Date.now();
+          }
+          const keyMatch = probeText.match(/#EXT-X-KEY:[^\n]*URI="([^"]+)"/i);
+          if (keyMatch?.[1]) {
+            const keyUrl = resolveUpstreamUri(keyMatch[1], probeRes.url || resolvedOriginalUrl);
+            if (isXLiveVideoKeyUrl(keyUrl)) {
+              const keyRes = await fetch(keyUrl, {
+                method: 'GET',
+                headers: buildXLiveKeyHeaders(),
+                signal: AbortSignal.timeout(8000),
               });
-              return;
+              if (keyRes.status === 401 || keyRes.status === 403) {
+                res.setHeader('Cache-Control', 'no-store');
+                res.status(403).json({
+                  error:
+                    'This private stream is AES-128 encrypted and X denied key access (403). Configure X_AUTH_TOKEN and X_CT0 from an authorized follower account on the server to decrypt it.',
+                });
+                return;
+              }
             }
           }
         }
@@ -4053,6 +4103,13 @@ async function startServer(): Promise<void> {
       manifestReadCount: 0,
       lastActivityAt: now,
       childUrls: new Map(),
+      ...(probedMasterText
+        ? {
+            cachedMasterText: probedMasterText,
+            cachedMasterFinalUrl: probedMasterFinalUrl,
+            cachedMasterAtMs: probedMasterAtMs,
+          }
+        : {}),
     });
 
     let directMasterManifest: string | undefined;
@@ -4326,6 +4383,31 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const hlsSkip = typeof req.query._HLS_skip === 'string' ? req.query._HLS_skip.trim() : '';
+      const hlsMsn = typeof req.query._HLS_msn === 'string' ? req.query._HLS_msn.trim() : '';
+      const hlsPart = typeof req.query._HLS_part === 'string' ? req.query._HLS_part.trim() : '';
+      const hasHlsDirectives = Boolean(hlsSkip || hlsMsn || hlsPart);
+      const forceMasterRefresh = req.query.refresh === '1';
+
+      if (
+        !hasHlsDirectives &&
+        !forceMasterRefresh &&
+        session.cachedMasterText &&
+        session.cachedMasterFinalUrl &&
+        session.cachedMasterAtMs &&
+        now - session.cachedMasterAtMs < 20_000
+      ) {
+        const rewritten = rewriteServerHlsManifest(
+          session.cachedMasterText,
+          session.cachedMasterFinalUrl,
+          session
+        );
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.status(200).send(rewritten);
+        return;
+      }
+
       let upstreamMasterUrl = session.originalUrl;
       if (session.isManagedLive1) {
         const refreshedLive1 = await resolveServerLive1UpstreamMasterUrl();
@@ -4336,9 +4418,6 @@ async function startServer(): Promise<void> {
       }
       try {
         const masterUrlObj = new URL(upstreamMasterUrl);
-        const hlsSkip = typeof req.query._HLS_skip === 'string' ? req.query._HLS_skip.trim() : '';
-        const hlsMsn = typeof req.query._HLS_msn === 'string' ? req.query._HLS_msn.trim() : '';
-        const hlsPart = typeof req.query._HLS_part === 'string' ? req.query._HLS_part.trim() : '';
         if (hlsSkip && /^(?:YES|NO|v2)$/i.test(hlsSkip)) {
           masterUrlObj.searchParams.set('_HLS_skip', hlsSkip);
         } else {
@@ -4371,9 +4450,15 @@ async function startServer(): Promise<void> {
         return;
       }
       const rawText = await upstreamRes.text();
+      const finalMasterUrl = upstreamRes.url || upstreamMasterUrl;
+      if (!hasHlsDirectives && rawText.includes('#EXTM3U')) {
+        session.cachedMasterText = rawText;
+        session.cachedMasterFinalUrl = finalMasterUrl;
+        session.cachedMasterAtMs = Date.now();
+      }
       const rewritten = rewriteServerHlsManifest(
         rawText,
-        upstreamRes.url || upstreamMasterUrl,
+        finalMasterUrl,
         session
       );
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
@@ -4592,6 +4677,20 @@ async function startServer(): Promise<void> {
       session.exp = now + STREAM_SESSION_TTL_MS;
     }
 
+    const upstreamAbort = new AbortController();
+    const headerTimeout = setTimeout(() => {
+      upstreamAbort.abort();
+    }, 15_000);
+    const totalTimeout = setTimeout(() => {
+      upstreamAbort.abort();
+    }, 35_000);
+    const onReqClose = () => {
+      if (!res.writableEnded) {
+        upstreamAbort.abort();
+      }
+    };
+    req.on('close', onReqClose);
+
     try {
       const fetchHeaders: Record<string, string> = isXKey
         ? buildXLiveKeyHeaders()
@@ -4602,30 +4701,69 @@ async function startServer(): Promise<void> {
       }
 
       const upstreamRes = await fetch(realUrl, {
-        method: 'GET',
+        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
         headers: fetchHeaders,
-        signal: AbortSignal.timeout(15000),
+        signal: upstreamAbort.signal,
       });
+      clearTimeout(headerTimeout);
 
       if (!upstreamRes.ok && upstreamRes.status !== 206) {
+        clearTimeout(totalTimeout);
+        req.off('close', onReqClose);
+        void upstreamRes.body?.cancel().catch(() => {});
         res.setHeader('Cache-Control', 'no-store');
         res.status(upstreamRes.status || 502).end();
         return;
       }
 
       const contentType = upstreamRes.headers.get('content-type');
+      const contentLength = upstreamRes.headers.get('content-length');
       const contentRange = upstreamRes.headers.get('content-range');
       const acceptRanges = upstreamRes.headers.get('accept-ranges');
       const cacheControl = upstreamRes.headers.get('cache-control');
       res.setHeader('Content-Type', contentType || 'video/mp2t');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
       if (contentRange) res.setHeader('Content-Range', contentRange);
       if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
       res.setHeader('Cache-Control', cacheControl || 'public, max-age=300');
 
-      const buf = Buffer.from(await upstreamRes.arrayBuffer());
-      res.status(upstreamRes.status).send(buf);
+      if (req.method === 'HEAD' || !upstreamRes.body) {
+        clearTimeout(totalTimeout);
+        req.off('close', onReqClose);
+        void upstreamRes.body?.cancel().catch(() => {});
+        res.status(upstreamRes.status).end();
+        return;
+      }
+
+      res.status(upstreamRes.status);
+      const nodeStream = Readable.fromWeb(upstreamRes.body as unknown as WebReadableStream);
+      const cleanup = () => {
+        clearTimeout(totalTimeout);
+        req.off('close', onReqClose);
+      };
+      nodeStream.on('error', () => {
+        cleanup();
+        if (!res.headersSent) {
+          res.status(502).json({ error: 'Upstream segment error' });
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
+      });
+      res.on('close', () => {
+        cleanup();
+        nodeStream.destroy();
+      });
+      res.on('finish', cleanup);
+      nodeStream.pipe(res);
     } catch {
-      res.status(502).json({ error: 'Upstream segment error' });
+      clearTimeout(headerTimeout);
+      clearTimeout(totalTimeout);
+      req.off('close', onReqClose);
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Upstream segment error' });
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
     }
   });
 

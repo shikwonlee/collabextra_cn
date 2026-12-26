@@ -566,7 +566,8 @@ export async function requestServerStreamSession(params: {
       reportedStatus === null ||
       (reportedStatus === 400 && status !== 400) ||
       status === 404 ||
-      status === 403
+      status === 403 ||
+      status === 401
     ) {
       reportedStatus = status;
       params.onErrorStatus?.(status, message);
@@ -577,80 +578,129 @@ export async function requestServerStreamSession(params: {
     if (params.signal?.aborted) return null;
 
     const endpoint = origin ? `${origin}/api/stream-session` : '/api/stream-session';
-    try {
-      const res = await fetchWithTimeout(
-        endpoint,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            url: params.url,
-            kind: params.kind,
-            isLive: Boolean(params.isLive),
-            resync: Boolean(params.resync),
-          }),
-        },
-        8500,
-        params.signal
-      );
+    const maxTriesForOrigin = origin === '' || finalCandidates.length === 1 ? 2 : 1;
 
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (!res.ok || !ct.includes('application/json')) {
-        const status = res.status || 502;
-        let errMsg: string | undefined;
-        if (ct.includes('application/json')) {
-          try {
-            const errBody = (await res.json()) as { error?: unknown };
-            if (typeof errBody?.error === 'string' && errBody.error.trim()) {
-              errMsg = errBody.error.trim();
+    for (let attempt = 0; attempt < maxTriesForOrigin; attempt += 1) {
+      if (params.signal?.aborted) return null;
+
+      try {
+        const res = await fetchWithTimeout(
+          endpoint,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              url: params.url,
+              kind: params.kind,
+              isLive: Boolean(params.isLive),
+              resync: Boolean(params.resync || attempt > 0),
+            }),
+          },
+          14000,
+          params.signal
+        );
+
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!res.ok || !ct.includes('application/json')) {
+          const status = res.status || 502;
+          let errMsg: string | undefined;
+          if (ct.includes('application/json')) {
+            try {
+              const errBody = (await res.json()) as { error?: unknown };
+              if (typeof errBody?.error === 'string' && errBody.error.trim()) {
+                errMsg = errBody.error.trim();
+              }
+            } catch {
+              // Ignore malformed error body
             }
-          } catch {
-            // Ignore malformed error body
           }
+          recordStatus(status, errMsg);
+          const isHardStatus =
+            status === 400 ||
+            status === 401 ||
+            status === 403 ||
+            status === 404 ||
+            status === 410;
+          if (isHardStatus) {
+            if (status === 400 && origin) {
+              markProxyUrlUnsupported(origin, params.url);
+            }
+            break;
+          }
+          if (attempt + 1 < maxTriesForOrigin) {
+            await new Promise<void>((resolve) => {
+              const t = window.setTimeout(resolve, 450);
+              params.signal?.addEventListener(
+                'abort',
+                () => {
+                  window.clearTimeout(t);
+                  resolve();
+                },
+                { once: true }
+              );
+            });
+            continue;
+          }
+          if (origin) {
+            markEdgeProxyFailed(origin);
+          }
+          break;
         }
-        recordStatus(status, errMsg);
-        if (status === 400 && origin) {
-          markProxyUrlUnsupported(origin, params.url);
-        } else {
+
+        const data = (await res.json()) as Partial<ServerStreamSessionResponse>;
+        if (
+          typeof data.sid === 'string' &&
+          typeof data.manifestUrl === 'string' &&
+          typeof data.expiresAt === 'number'
+        ) {
+          markEdgeProxyHealthy(origin);
+          const manifestUrl = origin ? `${origin}${data.manifestUrl}` : data.manifestUrl;
+          const result: ServerStreamSessionResponse = {
+            sid: data.sid,
+            manifestUrl,
+            expiresAt: data.expiresAt,
+            proxyOrigin: origin,
+            ...(typeof data.directMasterManifest === 'string' && data.directMasterManifest
+              ? {
+                  directMasterManifest: data.directMasterManifest,
+                  isEventPlayback: Boolean(data.isEventPlayback),
+                }
+              : {}),
+          };
+          if (isDynamicHls && result.directMasterManifest && result.isEventPlayback) {
+            writeCachedDirectHlsSession(params.url, result);
+          }
+          return result;
+        }
+
+        recordStatus(502);
+        if (origin) {
           markEdgeProxyFailed(origin);
         }
-        continue;
-      }
-
-      const data = (await res.json()) as Partial<ServerStreamSessionResponse>;
-      if (
-        typeof data.sid === 'string' &&
-        typeof data.manifestUrl === 'string' &&
-        typeof data.expiresAt === 'number'
-      ) {
-        markEdgeProxyHealthy(origin);
-        const manifestUrl = origin ? `${origin}${data.manifestUrl}` : data.manifestUrl;
-        const result: ServerStreamSessionResponse = {
-          sid: data.sid,
-          manifestUrl,
-          expiresAt: data.expiresAt,
-          proxyOrigin: origin,
-          ...(typeof data.directMasterManifest === 'string' && data.directMasterManifest
-            ? {
-                directMasterManifest: data.directMasterManifest,
-                isEventPlayback: Boolean(data.isEventPlayback),
-              }
-            : {}),
-        };
-        if (isDynamicHls && result.directMasterManifest && result.isEventPlayback) {
-          writeCachedDirectHlsSession(params.url, result);
+        break;
+      } catch {
+        if (params.signal?.aborted) return null;
+        recordStatus(502);
+        if (attempt + 1 < maxTriesForOrigin) {
+          await new Promise<void>((resolve) => {
+            const t = window.setTimeout(resolve, 450);
+            params.signal?.addEventListener(
+              'abort',
+              () => {
+                window.clearTimeout(t);
+                resolve();
+              },
+              { once: true }
+            );
+          });
+          continue;
         }
-        return result;
+        if (origin) {
+          markEdgeProxyFailed(origin);
+        }
       }
-
-      recordStatus(502);
-      markEdgeProxyFailed(origin);
-    } catch {
-      if (params.signal?.aborted) return null;
-      recordStatus(502);
-      markEdgeProxyFailed(origin);
     }
   }
 

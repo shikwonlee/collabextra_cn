@@ -1289,8 +1289,12 @@ function assertCfInternalPlayerRequest(request: Request, siteUrl: URL, allowNati
   if (
     allowNativeMediaPlayer &&
     !secSite &&
-    !referer &&
-    (ua.includes('applecoremedia/') || secDest === 'video' || secDest === 'audio')
+    !secMode &&
+    (ua.includes('applecoremedia/') ||
+      ua.includes('avfoundation') ||
+      ua.includes('stagefright') ||
+      ua.includes('exoplayer') ||
+      (!referer && (secDest === 'video' || secDest === 'audio')))
   ) {
     return true;
   }
@@ -2545,34 +2549,42 @@ async function handleCloudflareLiveApi(
           7000
         );
         if (!probeRes.ok) {
-          return jsonResp(
-            {
-              error:
-                probeRes.status === 401 || probeRes.status === 403
-                  ? 'Stream access was denied by upstream host.'
-                  : 'Live stream is currently offline or expired.',
-            },
-            probeRes.status === 401 || probeRes.status === 403 ? 403 : 404
-          );
-        }
-        const probeText = await probeRes.text();
-        const keyMatch = probeText.match(/#EXT-X-KEY:[^\n]*URI="([^"]+)"/i);
-        if (keyMatch?.[1]) {
-          const resolvedKeyUrl = new URL(keyMatch[1], probeRes.url || masterUrl).toString();
-          if (isXLiveVideoKeyCfUrl(resolvedKeyUrl)) {
-            const keyRes = await fetchWithCfTimeout(
-              resolvedKeyUrl,
-              { method: 'GET', headers: buildCfXLiveKeyHeaders(env) },
-              7000
+          if (
+            probeRes.status === 401 ||
+            probeRes.status === 403 ||
+            probeRes.status === 404 ||
+            probeRes.status === 410
+          ) {
+            return jsonResp(
+              {
+                error:
+                  probeRes.status === 401 || probeRes.status === 403
+                    ? 'Stream access was denied by upstream host.'
+                    : 'Live stream is currently offline or expired.',
+              },
+              probeRes.status === 401 || probeRes.status === 403 ? 403 : 404
             );
-            if (keyRes.status === 401 || keyRes.status === 403) {
-              return jsonResp(
-                {
-                  error:
-                    'This private stream is AES-128 encrypted and X denied key access (403). Configure X_AUTH_TOKEN and X_CT0 from an authorized follower account on the server to decrypt it.',
-                },
-                403
+          }
+        } else {
+          const probeText = await probeRes.text();
+          const keyMatch = probeText.match(/#EXT-X-KEY:[^\n]*URI="([^"]+)"/i);
+          if (keyMatch?.[1]) {
+            const resolvedKeyUrl = new URL(keyMatch[1], probeRes.url || masterUrl).toString();
+            if (isXLiveVideoKeyCfUrl(resolvedKeyUrl)) {
+              const keyRes = await fetchWithCfTimeout(
+                resolvedKeyUrl,
+                { method: 'GET', headers: buildCfXLiveKeyHeaders(env) },
+                7000
               );
+              if (keyRes.status === 401 || keyRes.status === 403) {
+                return jsonResp(
+                  {
+                    error:
+                      'This private stream is AES-128 encrypted and X denied key access (403). Configure X_AUTH_TOKEN and X_CT0 from an authorized follower account on the server to decrypt it.',
+                  },
+                  403
+                );
+              }
             }
           }
         }
@@ -3044,8 +3056,10 @@ async function handleCloudflareLiveApi(
         'content-type': sRes.headers.get('content-type') || 'video/mp2t',
         'cache-control': sRes.headers.get('cache-control') || 'public, max-age=300',
       };
+      const contentLength = sRes.headers.get('content-length');
       const contentRange = sRes.headers.get('content-range');
       const acceptRanges = sRes.headers.get('accept-ranges');
+      if (contentLength) outHeaders['content-length'] = contentLength;
       if (contentRange) outHeaders['content-range'] = contentRange;
       if (acceptRanges) outHeaders['accept-ranges'] = acceptRanges;
       return new Response(method === 'HEAD' ? null : sRes.body, {

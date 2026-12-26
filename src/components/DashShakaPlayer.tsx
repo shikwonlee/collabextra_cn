@@ -2382,6 +2382,7 @@ export function DashShakaPlayer({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<shaka.Player | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const usingNativeHlsRef = useRef(false);
 
   const hideTimerRef = useRef<number | null>(null);
   const retryTimerRef = useRef<number | null>(null);
@@ -2389,7 +2390,7 @@ export function DashShakaPlayer({
   const userMutedRef = useRef(false);
   const userPausedRef = useRef(false);
   const isPlayingRef = useRef(false);
-  const preferredHeightRef = useRef<number>(1080);
+  const preferredHeightRef = useRef<number>(isMobileDevice() ? -1 : 1080);
 
   const onControlsVisibilityChangeRef = useRef(onControlsVisibilityChange);
   const onPlayingChangeRef = useRef(onPlayingChange);
@@ -2429,7 +2430,10 @@ export function DashShakaPlayer({
   const [reloadNonce, setReloadNonce] = useState(0);
   const reconnectAttemptsRef = useRef(0);
   const [qualities, setQualities] = useState<QualityOption[]>([]);
-  const [selectedQuality, setSelectedQuality] = useState<number>(1080);
+  const [selectedQuality, setSelectedQuality] = useState<number>(() =>
+    isMobileDevice() ? -1 : 1080
+  );
+  const [isNativeHlsMode, setIsNativeHlsMode] = useState(false);
   const [resolutionLabel, setResolutionLabel] = useState<string>('LIVE');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPiP, setIsPiP] = useState(false);
@@ -2557,8 +2561,11 @@ export function DashShakaPlayer({
   }, []);
 
   useEffect(() => {
-    preferredHeightRef.current = 1080;
-    setSelectedQuality(1080);
+    const defaultQuality = isMobileDevice() ? -1 : 1080;
+    preferredHeightRef.current = defaultQuality;
+    setSelectedQuality(defaultQuality);
+    setQualities([]);
+    setIsNativeHlsMode(false);
   }, [src]);
 
   const syncTracksFromPlayer = useCallback((applyInitialDefault = false) => {
@@ -2602,6 +2609,12 @@ export function DashShakaPlayer({
       }
       parsed.sort((a, b) => b.height - a.height);
       setQualities(parsed);
+      if (parsed.length === 1 && preferredHeightRef.current === -1) {
+        setSelectedQuality(parsed[0].height);
+      } else if (parsed.length > 1 && applyInitialDefault && preferredHeightRef.current === -1) {
+        hls.currentLevel = -1;
+        setSelectedQuality(-1);
+      }
       if (parsed.length > 0 && applyInitialDefault && preferredHeightRef.current !== -1) {
         const targetHeight = preferredHeightRef.current;
         let bestIdx = hls.levels.findIndex((l) => resolveLevelHeight(l) === targetHeight);
@@ -2675,58 +2688,78 @@ export function DashShakaPlayer({
     const videoEl = videoRef.current;
     if (!videoEl) return;
 
-    const win = window as WindowWithMediaSource;
-    const usingManagedMediaSource =
-      typeof window.MediaSource === 'undefined' && typeof win.ManagedMediaSource !== 'undefined';
-    if (usingManagedMediaSource && win.ManagedMediaSource) {
-      try {
-        (window as unknown as { MediaSource: typeof MediaSource }).MediaSource =
-          win.ManagedMediaSource;
-      } catch {
-        // Ignore immutable MediaSource assignment
-      }
-      // Apple ManagedMediaSource requires disableRemotePlayback to avoid AirPlay/PiP conflicts
-      videoEl.disableRemotePlayback = true;
-    }
-
     const isXSource = isXStreamUrl(src);
     const isHlsSource = !isDashStreamUrl(src, streamType) || isHlsStreamUrl(src) || isXSource;
-    const useHlsJs = isHlsSource && Hls.isSupported();
+    const canPlayNativeHls = Boolean(
+      videoEl.canPlayType('application/vnd.apple.mpegurl') ||
+        videoEl.canPlayType('application/x-mpegurl')
+    );
+    const shouldPreferNativeHls =
+      isHlsSource && canPlayNativeHls && (isIosDevice() || !Hls.isSupported());
 
-    if (useHlsJs) {
+    if (shouldPreferNativeHls) {
+      usingNativeHlsRef.current = true;
+      setIsNativeHlsMode(true);
+      preferredHeightRef.current = -1;
+      setSelectedQuality(-1);
+      setQualities([]);
       setStreamError(null);
       reconnectAttemptsRef.current = 0;
       setIsBuffering(true);
       setStatusMessage('Connecting live feed…');
+      videoEl.disableRemotePlayback = false;
 
-      let hls: Hls | null = null;
-      let hlsNetworkRetries = 0;
-      let hlsMediaRetries = 0;
-      let lastHlsHttpStatus: number | null = null;
+      let nativeRetries = 0;
+      const nativeAbort = new AbortController();
 
-      const startHlsJsPlayback = async () => {
+      const loadNativeHlsSession = async (resync = false) => {
         try {
           let playbackUrl = src;
           let customErrorMsg: string | undefined;
           let backendStatus: number | null = null;
 
-          if (
+          const needsBackendSession =
             isXSource ||
             isDynamicHlsFeedUrl(src) ||
             isServerManagedHlsFeedUrl(src) ||
-            (await detectNodeBackendHost())
-          ) {
-            const session = await requestServerStreamSession({
+            (await detectNodeBackendHost());
+
+          if (needsBackendSession) {
+            let session = await requestServerStreamSession({
               url: src,
               kind: 'hls',
               isLive: true,
-              resync: reloadNonce > 0,
+              resync: resync || reloadNonce > 0,
+              signal: nativeAbort.signal,
               onErrorStatus: (status, message) => {
                 backendStatus = status;
                 if (message) customErrorMsg = message;
               },
             });
             if (cancelled) return;
+            if (
+              !session &&
+              backendStatus !== 400 &&
+              backendStatus !== 401 &&
+              backendStatus !== 403 &&
+              backendStatus !== 404 &&
+              backendStatus !== 410
+            ) {
+              await new Promise((r) => window.setTimeout(r, 700));
+              if (cancelled) return;
+              session = await requestServerStreamSession({
+                url: src,
+                kind: 'hls',
+                isLive: true,
+                resync: true,
+                signal: nativeAbort.signal,
+                onErrorStatus: (status, message) => {
+                  backendStatus = status;
+                  if (message) customErrorMsg = message;
+                },
+              });
+              if (cancelled) return;
+            }
             if (session?.manifestUrl) {
               playbackUrl = session.manifestUrl;
             } else if (
@@ -2750,31 +2783,364 @@ export function DashShakaPlayer({
           }
 
           if (cancelled) return;
+          videoEl.src = playbackUrl;
+          try {
+            videoEl.load();
+          } catch {
+            // Ignore load error on restricted WebViews
+          }
+          videoEl.muted = true;
+          setIsMuted(true);
+          void videoEl.play().catch(() => {
+            onControlsVisibilityChangeRef.current(true);
+          });
+        } catch {
+          if (!cancelled) {
+            setIsBuffering(false);
+            setStatusMessage('');
+            setStreamError({
+              code: 503,
+              message: describeHttpStreamError(503),
+            });
+            onControlsVisibilityChangeRef.current(true);
+          }
+        }
+      };
 
+      void loadNativeHlsSession(false);
+
+      const handleVideoPlay = () => {
+        if (cancelled) return;
+        isPlayingRef.current = true;
+        reconnectAttemptsRef.current = 0;
+        nativeRetries = 0;
+        setStreamError(null);
+        setIsPlaying(true);
+        if (videoEl.readyState >= 3) {
+          setIsBuffering(false);
+          setStatusMessage('');
+        }
+        onPlayingChangeRef.current(true);
+        scheduleAutoHide();
+      };
+
+      const handleVideoPause = () => {
+        if (cancelled) return;
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        onPlayingChangeRef.current(false);
+        clearHideTimer();
+        onControlsVisibilityChangeRef.current(true);
+      };
+
+      const handleVideoWaiting = () => {
+        if (!cancelled) {
+          setIsBuffering(true);
+          setStatusMessage('Buffering…');
+        }
+      };
+
+      const handleVideoPlaying = () => {
+        if (!cancelled) {
+          isPlayingRef.current = true;
+          reconnectAttemptsRef.current = 0;
+          nativeRetries = 0;
+          setStreamError(null);
+          setIsPlaying(true);
+          setIsBuffering(false);
+          setStatusMessage('');
+          syncResolutionText();
+          onPlayingChangeRef.current(true);
+          scheduleAutoHide();
+        }
+      };
+
+      const handleVideoCanPlay = () => {
+        if (!cancelled) {
+          syncResolutionText();
+          if (!videoEl.paused || videoEl.readyState >= 3) {
+            setIsBuffering(false);
+            setStatusMessage('');
+          }
+        }
+      };
+
+      const handleVideoTimeUpdate = () => {
+        if (!cancelled && !videoEl.paused && videoEl.readyState >= 3) {
+          setIsBuffering(false);
+          setStatusMessage('');
+        }
+      };
+
+      const handleLoadedMetadata = () => {
+        if (!cancelled) {
+          syncResolutionText();
+        }
+      };
+
+      const handleVolumeEvent = () => {
+        if (cancelled) return;
+        setIsMuted(videoEl.muted || videoEl.volume === 0);
+        setVolume(videoEl.volume);
+      };
+
+      const handleNativeError = () => {
+        if (cancelled) return;
+        if (nativeRetries < 2) {
+          nativeRetries += 1;
+          setIsBuffering(true);
+          setStatusMessage('Reconnecting…');
+          if (retryTimerRef.current !== null) {
+            window.clearTimeout(retryTimerRef.current);
+          }
+          retryTimerRef.current = window.setTimeout(() => {
+            if (!cancelled) {
+              void loadNativeHlsSession(true);
+            }
+          }, 900 * nativeRetries);
+          return;
+        }
+        setIsBuffering(false);
+        setStatusMessage('');
+        setStreamError({
+          code: 503,
+          message: describeHttpStreamError(503),
+        });
+        onControlsVisibilityChangeRef.current(true);
+      };
+
+      const handleFirstGestureUnmute = (event: Event) => {
+        if (cancelled || userMutedRef.current) return;
+        const target = event.target as HTMLElement | null;
+        if (target?.closest('[data-unmute-chip="true"]')) {
+          return;
+        }
+        if (
+          target?.closest('[data-player-controls="true"]') ||
+          target?.closest('[aria-label="Back to videos"]')
+        ) {
+          window.removeEventListener('pointerdown', handleFirstGestureUnmute, true);
+          window.removeEventListener('click', handleFirstGestureUnmute, true);
+          window.removeEventListener('keydown', handleFirstGestureUnmute, true);
+          return;
+        }
+        if (videoEl.muted) {
+          videoEl.muted = false;
+          if (videoEl.volume === 0) {
+            videoEl.volume = 1;
+          }
+          setIsMuted(false);
+          setVolume(videoEl.volume);
+        }
+        if (!videoEl.muted) {
+          window.removeEventListener('pointerdown', handleFirstGestureUnmute, true);
+          window.removeEventListener('click', handleFirstGestureUnmute, true);
+          window.removeEventListener('keydown', handleFirstGestureUnmute, true);
+        }
+      };
+
+      videoEl.addEventListener('play', handleVideoPlay);
+      videoEl.addEventListener('pause', handleVideoPause);
+      videoEl.addEventListener('waiting', handleVideoWaiting);
+      videoEl.addEventListener('playing', handleVideoPlaying);
+      videoEl.addEventListener('canplay', handleVideoCanPlay);
+      videoEl.addEventListener('loadeddata', handleVideoCanPlay);
+      videoEl.addEventListener('timeupdate', handleVideoTimeUpdate);
+      videoEl.addEventListener('loadedmetadata', handleLoadedMetadata);
+      videoEl.addEventListener('resize', handleLoadedMetadata);
+      videoEl.addEventListener('volumechange', handleVolumeEvent);
+      videoEl.addEventListener('error', handleNativeError);
+
+      window.addEventListener('pointerdown', handleFirstGestureUnmute, true);
+      window.addEventListener('click', handleFirstGestureUnmute, true);
+      window.addEventListener('keydown', handleFirstGestureUnmute, true);
+
+      return () => {
+        cancelled = true;
+        nativeAbort.abort();
+        usingNativeHlsRef.current = false;
+        setIsNativeHlsMode(false);
+        clearHideTimer();
+        if (retryTimerRef.current !== null) {
+          window.clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
+        }
+        videoEl.removeEventListener('play', handleVideoPlay);
+        videoEl.removeEventListener('pause', handleVideoPause);
+        videoEl.removeEventListener('waiting', handleVideoWaiting);
+        videoEl.removeEventListener('playing', handleVideoPlaying);
+        videoEl.removeEventListener('canplay', handleVideoCanPlay);
+        videoEl.removeEventListener('loadeddata', handleVideoCanPlay);
+        videoEl.removeEventListener('timeupdate', handleVideoTimeUpdate);
+        videoEl.removeEventListener('loadedmetadata', handleLoadedMetadata);
+        videoEl.removeEventListener('resize', handleLoadedMetadata);
+        videoEl.removeEventListener('volumechange', handleVolumeEvent);
+        videoEl.removeEventListener('error', handleNativeError);
+        window.removeEventListener('pointerdown', handleFirstGestureUnmute, true);
+        window.removeEventListener('click', handleFirstGestureUnmute, true);
+        window.removeEventListener('keydown', handleFirstGestureUnmute, true);
+        try {
+          videoEl.pause();
+          videoEl.removeAttribute('src');
+          videoEl.load();
+        } catch {
+          // Ignore teardown errors
+        }
+      };
+    }
+
+    usingNativeHlsRef.current = false;
+    setIsNativeHlsMode(false);
+
+    const win = window as WindowWithMediaSource;
+    const usingManagedMediaSource =
+      typeof window.MediaSource === 'undefined' && typeof win.ManagedMediaSource !== 'undefined';
+    if (usingManagedMediaSource && win.ManagedMediaSource) {
+      try {
+        (window as unknown as { MediaSource: typeof MediaSource }).MediaSource =
+          win.ManagedMediaSource;
+      } catch {
+        // Ignore immutable MediaSource assignment
+      }
+      // Apple ManagedMediaSource requires disableRemotePlayback to avoid AirPlay/PiP conflicts
+      videoEl.disableRemotePlayback = true;
+    }
+
+    const useHlsJs = isHlsSource && Hls.isSupported();
+
+    if (useHlsJs) {
+      setStreamError(null);
+      reconnectAttemptsRef.current = 0;
+      setIsBuffering(true);
+      setStatusMessage('Connecting live feed…');
+
+      let hls: Hls | null = null;
+      let hlsNetworkRetries = 0;
+      let hlsMediaRetries = 0;
+      let hlsSessionRetries = 0;
+      let lastHlsHttpStatus: number | null = null;
+      const hlsAbort = new AbortController();
+
+      const resolveHlsPlaybackUrl = async (forceResync: boolean) => {
+        let playbackUrl = src;
+        let customErrorMsg: string | undefined;
+        let backendStatus: number | null = null;
+
+        if (
+          isXSource ||
+          isDynamicHlsFeedUrl(src) ||
+          isServerManagedHlsFeedUrl(src) ||
+          (await detectNodeBackendHost())
+        ) {
+          let session = await requestServerStreamSession({
+            url: src,
+            kind: 'hls',
+            isLive: true,
+            resync: forceResync || reloadNonce > 0,
+            signal: hlsAbort.signal,
+            onErrorStatus: (status, message) => {
+              backendStatus = status;
+              if (message) customErrorMsg = message;
+            },
+          });
+          if (cancelled) return null;
+          if (
+            !session &&
+            backendStatus !== 400 &&
+            backendStatus !== 401 &&
+            backendStatus !== 403 &&
+            backendStatus !== 404 &&
+            backendStatus !== 410
+          ) {
+            await new Promise((r) => window.setTimeout(r, 700));
+            if (cancelled) return null;
+            session = await requestServerStreamSession({
+              url: src,
+              kind: 'hls',
+              isLive: true,
+              resync: true,
+              signal: hlsAbort.signal,
+              onErrorStatus: (status, message) => {
+                backendStatus = status;
+                if (message) customErrorMsg = message;
+              },
+            });
+            if (cancelled) return null;
+          }
+          if (session?.manifestUrl) {
+            playbackUrl = session.manifestUrl;
+          } else if (
+            isXSource ||
+            src.startsWith('/api/edge-fetch/') ||
+            backendStatus === 401 ||
+            backendStatus === 403 ||
+            backendStatus === 404 ||
+            Boolean(customErrorMsg)
+          ) {
+            return { ok: false as const, code: backendStatus ?? 503, customErrorMsg };
+          }
+        }
+        return { ok: true as const, playbackUrl };
+      };
+
+      const startHlsJsPlayback = async () => {
+        try {
+          const resolved = await resolveHlsPlaybackUrl(false);
+          if (cancelled || !resolved) return;
+          if (!resolved.ok) {
+            setIsBuffering(false);
+            setStatusMessage('');
+            setStreamError({
+              code: resolved.code,
+              message: resolved.customErrorMsg || describeHttpStreamError(resolved.code),
+            });
+            onControlsVisibilityChangeRef.current(true);
+            return;
+          }
+          const playbackUrl = resolved.playbackUrl;
+
+          if (cancelled) return;
+
+          const mobile = isMobileDevice();
           hls = new Hls({
             enableWorker: !isIosDevice(),
-            lowLatencyMode: true,
-            maxBufferLength: 24,
-            backBufferLength: 60,
-            maxBufferSize: isMobileDevice() ? 120_000_000 : 200_000_000,
+            preferManagedMediaSource: true,
+            lowLatencyMode: false,
+            startLevel: -1,
+            abrEwmaDefaultEstimate: mobile ? 800_000 : 5_000_000,
+            abrEwmaFastLive: 3.0,
+            abrEwmaSlowLive: 9.0,
+            maxBufferLength: mobile ? 16 : 24,
+            maxMaxBufferLength: mobile ? 32 : 48,
+            backBufferLength: mobile ? 30 : 60,
+            liveBackBufferLength: mobile ? 30 : 60,
+            liveSyncDurationCount: mobile ? 3 : 2,
+            liveMaxLatencyDurationCount: mobile ? 10 : 8,
+            maxBufferSize: mobile ? 90_000_000 : 200_000_000,
+            maxBufferHole: 0.5,
+            nudgeOffset: 0.2,
+            nudgeMaxRetry: 5,
             startFragPrefetch: true,
-            fragLoadingTimeOut: 15_000,
-            fragLoadingMaxRetry: 6,
-            fragLoadingRetryDelay: 500,
-            levelLoadingTimeOut: 10_000,
+            manifestLoadingTimeOut: 15_000,
+            manifestLoadingMaxRetry: 4,
+            manifestLoadingRetryDelay: 700,
+            levelLoadingTimeOut: 15_000,
             levelLoadingMaxRetry: 5,
-            liveBackBufferLength: 60,
+            levelLoadingRetryDelay: 700,
+            fragLoadingTimeOut: 25_000,
+            fragLoadingMaxRetry: 6,
+            fragLoadingRetryDelay: 600,
           });
           hlsRef.current = hls;
 
           hls.on(Hls.Events.MANIFEST_PARSED, () => {
             if (cancelled) return;
             reconnectAttemptsRef.current = 0;
+            hlsNetworkRetries = 0;
+            hlsSessionRetries = 0;
             setStreamError(null);
             syncTracksFromPlayer(true);
             syncResolutionText();
-            setIsBuffering(false);
-            setStatusMessage('');
 
             videoEl.muted = true;
             setIsMuted(true);
@@ -2817,16 +3183,50 @@ export function DashShakaPlayer({
 
             if (!data.fatal) return;
 
-            if (
-              data.type === Hls.ErrorTypes.NETWORK_ERROR &&
-              (respCode === null || (respCode !== 403 && respCode !== 401 && respCode !== 410 && respCode !== 404)) &&
-              hlsNetworkRetries < 3
-            ) {
-              hlsNetworkRetries += 1;
-              setIsBuffering(true);
-              setStatusMessage('Reconnecting…');
-              hls?.startLoad();
-              return;
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              const isReauthable =
+                respCode === 403 ||
+                respCode === 410 ||
+                respCode === null ||
+                respCode >= 500;
+              if (
+                respCode !== 403 &&
+                respCode !== 401 &&
+                respCode !== 410 &&
+                respCode !== 404 &&
+                hlsNetworkRetries < 3
+              ) {
+                hlsNetworkRetries += 1;
+                setIsBuffering(true);
+                setStatusMessage('Reconnecting…');
+                hls?.startLoad();
+                return;
+              }
+              if (isReauthable && hlsSessionRetries < 2) {
+                hlsSessionRetries += 1;
+                hlsNetworkRetries = 0;
+                setIsBuffering(true);
+                setStatusMessage('Reconnecting…');
+                void resolveHlsPlaybackUrl(true).then((fresh) => {
+                  if (cancelled || !hls) return;
+                  if (fresh && fresh.ok) {
+                    hls.loadSource(fresh.playbackUrl);
+                    hls.startLoad();
+                  } else {
+                    const code = (fresh && !fresh.ok ? fresh.code : null) ?? respCode ?? lastHlsHttpStatus ?? 503;
+                    setIsBuffering(false);
+                    setStatusMessage('');
+                    setStreamError({
+                      code,
+                      message:
+                        (fresh && !fresh.ok && fresh.customErrorMsg) ||
+                        describeHttpStreamError(code),
+                    });
+                    onControlsVisibilityChangeRef.current(true);
+                  }
+                });
+                return;
+              }
             }
 
             if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsMediaRetries < 2) {
@@ -2835,7 +3235,7 @@ export function DashShakaPlayer({
               return;
             }
 
-            const errCode = respCode ?? lastHlsHttpStatus;
+            const errCode = respCode ?? lastHlsHttpStatus ?? 503;
             setIsBuffering(false);
             setStatusMessage('');
             setStreamError({
@@ -2852,8 +3252,8 @@ export function DashShakaPlayer({
             setIsBuffering(false);
             setStatusMessage('');
             setStreamError({
-              code: null,
-              message: describeHttpStreamError(null),
+              code: 503,
+              message: describeHttpStreamError(503),
             });
             onControlsVisibilityChangeRef.current(true);
           }
@@ -2868,8 +3268,10 @@ export function DashShakaPlayer({
         reconnectAttemptsRef.current = 0;
         setStreamError(null);
         setIsPlaying(true);
-        setIsBuffering(false);
-        setStatusMessage('');
+        if (videoEl.readyState >= 3) {
+          setIsBuffering(false);
+          setStatusMessage('');
+        }
         onPlayingChangeRef.current(true);
         scheduleAutoHide();
       };
@@ -2901,6 +3303,16 @@ export function DashShakaPlayer({
           syncResolutionText();
           onPlayingChangeRef.current(true);
           scheduleAutoHide();
+        }
+      };
+
+      const handleVideoCanPlay = () => {
+        if (!cancelled) {
+          syncResolutionText();
+          if (!videoEl.paused && videoEl.readyState >= 3) {
+            setIsBuffering(false);
+            setStatusMessage('');
+          }
         }
       };
 
@@ -2951,6 +3363,8 @@ export function DashShakaPlayer({
       videoEl.addEventListener('pause', handleVideoPause);
       videoEl.addEventListener('waiting', handleVideoWaiting);
       videoEl.addEventListener('playing', handleVideoPlaying);
+      videoEl.addEventListener('canplay', handleVideoCanPlay);
+      videoEl.addEventListener('loadeddata', handleVideoCanPlay);
       videoEl.addEventListener('loadedmetadata', handleLoadedMetadata);
       videoEl.addEventListener('resize', handleLoadedMetadata);
       videoEl.addEventListener('volumechange', handleVolumeEvent);
@@ -2961,6 +3375,7 @@ export function DashShakaPlayer({
 
       return () => {
         cancelled = true;
+        hlsAbort.abort();
         clearHideTimer();
         if (retryTimerRef.current !== null) {
           window.clearTimeout(retryTimerRef.current);
@@ -2970,6 +3385,8 @@ export function DashShakaPlayer({
         videoEl.removeEventListener('pause', handleVideoPause);
         videoEl.removeEventListener('waiting', handleVideoWaiting);
         videoEl.removeEventListener('playing', handleVideoPlaying);
+        videoEl.removeEventListener('canplay', handleVideoCanPlay);
+        videoEl.removeEventListener('loadeddata', handleVideoCanPlay);
         videoEl.removeEventListener('loadedmetadata', handleLoadedMetadata);
         videoEl.removeEventListener('resize', handleLoadedMetadata);
         videoEl.removeEventListener('volumechange', handleVolumeEvent);
@@ -3550,12 +3967,12 @@ export function DashShakaPlayer({
     const videoEl = videoRef.current;
     if (!videoEl) return null;
 
-    if (hls) {
+    if (hls || usingNativeHlsRef.current) {
       const sk = videoEl.seekable;
       if (!sk || sk.length === 0) return null;
       const seekStart = sk.start(0);
       const seekEnd = sk.end(sk.length - 1);
-      if (!Number.isFinite(seekEnd) || seekEnd <= 0) return null;
+      if (!Number.isFinite(seekStart) || !Number.isFinite(seekEnd) || seekEnd <= 0) return null;
       const cur = videoEl.currentTime;
       const effectiveMin = seekStart;
       const effectiveMax = Math.max(effectiveMin, seekEnd);
@@ -4565,7 +4982,7 @@ export function DashShakaPlayer({
             <select
               value={
                 qualities.length === 0
-                  ? selectedQuality === -1
+                  ? isNativeHlsMode || selectedQuality === -1
                     ? '-1'
                     : '1080'
                   : selectedQuality === -1 || qualities.some((q) => q.height === selectedQuality)
@@ -4577,14 +4994,20 @@ export function DashShakaPlayer({
               className="h-7 @md:h-7.5 @lg:h-8 px-1.5 @lg:px-2 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-white text-[10px] @lg:text-xs font-semibold outline-none cursor-pointer"
             >
               {qualities.length === 0 ? (
-                <>
-                  <option value="1080" className="bg-[#161614] text-white">
-                    1080p
-                  </option>
+                isNativeHlsMode ? (
                   <option value="-1" className="bg-[#161614] text-white">
                     Auto
                   </option>
-                </>
+                ) : (
+                  <>
+                    <option value="-1" className="bg-[#161614] text-white">
+                      Auto
+                    </option>
+                    <option value="1080" className="bg-[#161614] text-white">
+                      1080p
+                    </option>
+                  </>
+                )
               ) : (
                 <>
                   {qualities.map((q) => (
